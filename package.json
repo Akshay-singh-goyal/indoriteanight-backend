@@ -16,6 +16,7 @@
     "mongoose": "^8.8.4",
     "multer": "^2.5.0",
     "seed": "^0.4.4",
+    "seed-reset": "^0.1.4",
     "socket.io": "^4.8.1"
   }
 }

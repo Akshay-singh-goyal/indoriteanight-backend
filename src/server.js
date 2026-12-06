@@ -5,31 +5,98 @@ const express = require('express');
 const cors = require('cors');
 const mongoose = require('mongoose');
 const { Server } = require('socket.io');
+
 const createRouter = require('./routes/apiRoutes');
 const createSupportRouter = require('./routes/supportRoutes');
 const bannerStoryRoutes = require('./routes/bannerStoryRoutes');
 
 const PORT = process.env.PORT || 5000;
-const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/cloud_kitchen_erp';
-const CLIENT_URL = process.env.CLIENT_URL || 'http://localhost:5173';
+const MONGODB_URI =
+  process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/cloud_kitchen_erp';
+
+const allowedOrigins = (process.env.CLIENT_URL || 'http://localhost:5173')
+  .split(',')
+  .map((url) => url.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+
+const isOriginAllowed = (origin) => {
+  if (!origin) return true;
+  const cleanedOrigin = origin.replace(/\/+$/, '');
+  return allowedOrigins.includes('*') || allowedOrigins.includes(cleanedOrigin);
+};
 
 const app = express();
-app.use(cors({ origin: true, credentials: true }));
+
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (isOriginAllowed(origin)) {
+        return callback(null, true);
+      }
+      return callback(new Error(`HTTP CORS blocked for origin: ${origin}`));
+    },
+    credentials: true,
+  })
+);
+
 app.use(express.json({ limit: '5mb' }));
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
 const server = http.createServer(app);
+
 const io = new Server(server, {
   cors: {
-    origin: CLIENT_URL,
+    origin(origin, callback) {
+      if (isOriginAllowed(origin)) {
+        return callback(null, true);
+      }
+      return callback(new Error(`Socket CORS blocked for origin: ${origin}`));
+    },
     methods: ['GET', 'POST', 'PATCH', 'DELETE'],
+    credentials: true,
   },
+  transports: ['websocket', 'polling'],
 });
 
+// Routes aur controllers mein io access karne ke liye
 app.set('io', io);
 
 io.on('connection', (socket) => {
-  socket.emit('connected', { ok: true, time: new Date().toISOString() });
+  console.log('Socket connected:', socket.id);
+
+  socket.emit('connected', {
+    ok: true,
+    socketId: socket.id,
+    time: new Date().toISOString(),
+  });
+
+  // Admin room join
+  socket.on('support:join_admin', () => {
+    socket.join('admin_support_room');
+    console.log(`Socket ${socket.id} joined admin_support_room`);
+  });
+
+  // Customer / specific ticket room join
+  socket.on('support:join_ticket', (payload = {}) => {
+    const ticketId = typeof payload === 'string' ? payload : payload.ticketId;
+    if (ticketId) {
+      const roomName = `ticket_${String(ticketId)}`;
+      socket.join(roomName);
+      console.log(`Socket ${socket.id} joined ${roomName}`);
+    }
+  });
+
+  // Room leave (optional cleanup)
+  socket.on('support:leave_ticket', (payload = {}) => {
+    const ticketId = typeof payload === 'string' ? payload : payload.ticketId;
+    if (ticketId) {
+      socket.leave(`ticket_${String(ticketId)}`);
+    }
+  });
+
+  socket.on('disconnect', (reason) => {
+    console.log('Socket disconnected:', socket.id, '| Reason:', reason);
+  });
 });
 
 app.get('/api/health', (req, res) => {
@@ -37,6 +104,7 @@ app.get('/api/health', (req, res) => {
     ok: true,
     service: 'Cloud Kitchen ERP API',
     dbConnected: mongoose.connection.readyState === 1,
+    allowedOrigins,
   });
 });
 
@@ -44,12 +112,26 @@ app.use('/api', createRouter(io));
 app.use('/api', bannerStoryRoutes);
 app.use('/api/support', createSupportRouter(io));
 
+// Unknown API routes ke liye clean JSON response
+app.use('/api', (req, res) => {
+  res.status(404).json({ ok: false, error: 'API route not found' });
+});
+
+// Global error handler
+app.use((err, req, res, next) => {
+  console.error('Server error:', err.message);
+  res.status(err.status || 500).json({
+    ok: false,
+    error: err.message || 'Internal Server Error',
+  });
+});
+
 mongoose
   .connect(MONGODB_URI)
   .then(() => {
-    console.log('MongoDB connected:', MONGODB_URI);
-    server.listen(PORT, () => {
-      console.log(`Cloud Kitchen Backend running on http://localhost:${PORT}`);
+    console.log('MongoDB connected successfully');
+    server.listen(PORT, '0.0.0.0', () => {
+      console.log(`Cloud Kitchen Backend running on port ${PORT}`);
     });
   })
   .catch((err) => {
