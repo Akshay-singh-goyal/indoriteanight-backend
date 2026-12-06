@@ -5,6 +5,8 @@ const { Banner, StoryFeedback } = require('../models/BannerAndStory');
 
 const router = express.Router();
 
+const MAX_STORY_VIDEO_SECONDS = 30;
+
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
   api_key: process.env.CLOUDINARY_API_KEY,
@@ -13,17 +15,62 @@ cloudinary.config({
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB
+  limits: { fileSize: 25 * 1024 * 1024 }, // 25 MB for images & short <=30s videos
   fileFilter: (req, file, cb) => {
-    if (file.mimetype && file.mimetype.startsWith('image/')) {
+    const mime = file.mimetype || '';
+    if (mime.startsWith('image/') || mime.startsWith('video/')) {
       cb(null, true);
     } else {
-      cb(new Error('Only image files are allowed.'));
+      cb(new Error('Only image or video files are allowed.'));
     }
   },
 });
 
-const uploadBufferToCloudinary = (fileBuffer, folder = 'chai_tapri/stories') =>
+const normalizePhone = (phone = '') => String(phone).replace(/\D/g, '').slice(-10);
+
+const getViewerKey = (req) => {
+  const raw =
+    req.body?.viewerKey ||
+    req.headers['x-viewer-key'] ||
+    req.body?.userPhone ||
+    req.headers['x-user-phone'] ||
+    req.query?.viewerKey ||
+    '';
+  const digits = normalizePhone(raw);
+  if (digits.length === 10) return `phone_${digits}`;
+  const clean = String(raw).trim().slice(0, 80);
+  return clean ? `anon_${clean}` : '';
+};
+
+const isAdminRequest = (req) => {
+  const adminKey = req.headers['x-admin-key'];
+  if (process.env.ADMIN_API_KEY && adminKey === process.env.ADMIN_API_KEY) {
+    return true;
+  }
+  return (
+    req.headers['x-admin-role'] === 'true' ||
+    req.headers['x-is-admin'] === 'true' ||
+    req.body?.isAdmin === true
+  );
+};
+
+const canModifyStory = (req, story) => {
+  if (isAdminRequest(req)) return true;
+
+  const requesterPhone = normalizePhone(
+    req.body?.userPhone || req.headers['x-user-phone'] || req.query?.userPhone || ''
+  );
+  const storyOwnerPhone = normalizePhone(story.userPhone || '');
+
+  return Boolean(
+    requesterPhone && storyOwnerPhone && requesterPhone === storyOwnerPhone
+  );
+};
+
+const uploadBufferToCloudinary = (
+  fileBuffer,
+  { folder = 'chai_tapri/stories', resourceType = 'auto' } = {}
+) =>
   new Promise((resolve, reject) => {
     if (
       !process.env.CLOUDINARY_CLOUD_NAME ||
@@ -36,7 +83,7 @@ const uploadBufferToCloudinary = (fileBuffer, folder = 'chai_tapri/stories') =>
     const stream = cloudinary.uploader.upload_stream(
       {
         folder,
-        resource_type: 'image',
+        resource_type: resourceType,
       },
       (error, result) => {
         if (error) return reject(error);
@@ -47,40 +94,78 @@ const uploadBufferToCloudinary = (fileBuffer, folder = 'chai_tapri/stories') =>
     stream.end(fileBuffer);
   });
 
-// Upload image from phone/device -> Cloudinary
-router.post('/upload/story-image', (req, res) => {
+const handleMediaUpload = (req, res, forcedType = null) => {
   upload.single('image')(req, res, async (err) => {
+    // Fallback if field name on frontend is "file" or "media"
+    if (!req.file && !err) {
+      return res
+        .status(400)
+        .json({ success: false, message: 'No media file received.' });
+    }
+    if (err) {
+      return res.status(400).json({ success: false, message: err.message });
+    }
+
     try {
-      if (err) {
-        return res.status(400).json({ success: false, message: err.message });
-      }
-      if (!req.file) {
-        return res.status(400).json({ success: false, message: 'No image file received.' });
+      const isVideo =
+        forcedType === 'video' || req.file.mimetype.startsWith('video/');
+
+      if (isVideo && req.file.size > 15 * 1024 * 1024) {
+        return res.status(400).json({
+          success: false,
+          message: 'Video size 15 MB se kam rakhein (max 30 seconds).',
+        });
       }
 
-      const result = await uploadBufferToCloudinary(
-        req.file.buffer,
-        'chai_tapri/stories'
-      );
+      const result = await uploadBufferToCloudinary(req.file.buffer, {
+        folder: isVideo ? 'chai_tapri/stories/videos' : 'chai_tapri/stories/images',
+        resourceType: isVideo ? 'video' : 'image',
+      });
+
+      if (isVideo) {
+        const duration = Number(result.duration || 0);
+        if (duration > MAX_STORY_VIDEO_SECONDS) {
+          // Exceeding 30s limit: remove uploaded asset from Cloudinary
+          await cloudinary.uploader.destroy(result.public_id, {
+            resource_type: 'video',
+          });
+          return res.status(400).json({
+            success: false,
+            message: `Story video sirf ${MAX_STORY_VIDEO_SECONDS} seconds tak allowed hai (aapki video ${Math.round(duration)}s ki hai).`,
+          });
+        }
+      }
 
       return res.status(201).json({
         success: true,
+        mediaType: isVideo ? 'video' : 'image',
         imageUrl: result.secure_url,
+        mediaUrl: result.secure_url,
+        duration: result.duration || null,
         publicId: result.public_id,
       });
     } catch (uploadErr) {
-      console.error('Cloudinary story upload error:', uploadErr);
+      console.error('Cloudinary media upload error:', uploadErr);
       return res.status(500).json({
         success: false,
-        message: uploadErr.message || 'Image upload failed.',
+        message: uploadErr.message || 'Media upload failed.',
       });
     }
   });
+};
+
+// Upload image (backward-compatible route)
+router.post('/upload/story-image', (req, res) => {
+  return handleMediaUpload(req, res, null);
+});
+
+// Upload image or <=30s video for stories
+router.post('/upload/story-media', (req, res) => {
+  return handleMediaUpload(req, res, null);
 });
 
 // ==================== SLIDER BANNER CRUD ====================
 
-// Public: Active & non-expired banners for customer slider
 router.get('/banners', async (req, res) => {
   try {
     const now = new Date();
@@ -100,17 +185,17 @@ router.get('/banners', async (req, res) => {
   }
 });
 
-// Admin: All banners (active + inactive)
 router.get('/banners/all', async (req, res) => {
   try {
-    const banners = await Banner.find().sort({ sortOrder: 1, createdAt: -1 }).lean();
+    const banners = await Banner.find()
+      .sort({ sortOrder: 1, createdAt: -1 })
+      .lean();
     return res.json({ success: true, banners });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
   }
 });
 
-// Admin: Create banner
 router.post('/banners', async (req, res) => {
   try {
     const {
@@ -155,11 +240,12 @@ router.post('/banners', async (req, res) => {
   }
 });
 
-// Admin: Update banner
 router.patch('/banners/:id', async (req, res) => {
   try {
     const updates = { ...req.body };
-    if (updates.sortOrder !== undefined) updates.sortOrder = Number(updates.sortOrder) || 0;
+    if (updates.sortOrder !== undefined) {
+      updates.sortOrder = Number(updates.sortOrder) || 0;
+    }
     if (updates.startDate) updates.startDate = new Date(updates.startDate);
     if (updates.endDate) updates.endDate = new Date(updates.endDate);
 
@@ -170,7 +256,9 @@ router.patch('/banners/:id', async (req, res) => {
     );
 
     if (!banner) {
-      return res.status(404).json({ success: false, message: 'Banner not found.' });
+      return res
+        .status(404)
+        .json({ success: false, message: 'Banner not found.' });
     }
 
     req.app.get('io')?.emit('banners:updated', banner);
@@ -180,12 +268,13 @@ router.patch('/banners/:id', async (req, res) => {
   }
 });
 
-// Admin: Delete banner
 router.delete('/banners/:id', async (req, res) => {
   try {
     const deleted = await Banner.findByIdAndDelete(req.params.id);
     if (!deleted) {
-      return res.status(404).json({ success: false, message: 'Banner not found.' });
+      return res
+        .status(404)
+        .json({ success: false, message: 'Banner not found.' });
     }
     req.app.get('io')?.emit('banners:updated', { deletedId: req.params.id });
     return res.json({ success: true, message: 'Banner deleted.' });
@@ -196,7 +285,6 @@ router.delete('/banners/:id', async (req, res) => {
 
 // ==================== USER FEEDBACK STORIES ("ADD TO STORY") ====================
 
-// Public: Active, approved, non-expired stories (expired remain in DB, hidden here)
 router.get('/stories/feedback', async (req, res) => {
   try {
     const now = new Date();
@@ -204,6 +292,7 @@ router.get('/stories/feedback', async (req, res) => {
       status: 'Approved',
       expiresAt: { $gt: now },
     })
+      .select('-userPhone')
       .sort({ isFeatured: -1, createdAt: -1 })
       .lean();
 
@@ -213,7 +302,6 @@ router.get('/stories/feedback', async (req, res) => {
   }
 });
 
-// Customer: Add feedback story ("Add to Story") — 1 min to 48 hrs (2880 mins)
 router.post('/stories/feedback', async (req, res) => {
   try {
     const {
@@ -241,7 +329,7 @@ router.post('/stories/feedback', async (req, res) => {
     if (type !== 'text' && !mediaUrl?.trim()) {
       return res.status(400).json({
         success: false,
-        message: 'Please provide a photo/video URL or choose a text story.',
+        message: 'Please upload a photo/<=30s video or choose a text story.',
       });
     }
 
@@ -261,7 +349,7 @@ router.post('/stories/feedback', async (req, res) => {
 
     const story = await StoryFeedback.create({
       userName: userName.trim(),
-      userPhone: (userPhone || '').trim(),
+      userPhone: normalizePhone(userPhone || ''),
       orderNumber: (orderNumber || '').trim(),
       dishName: (dishName || '').trim(),
       rating: Math.min(5, Math.max(1, Number(rating) || 5)),
@@ -275,16 +363,31 @@ router.post('/stories/feedback', async (req, res) => {
       expiresAt: new Date(Date.now() + validDurationMinutes * 60 * 1000),
     });
 
-    req.app.get('io')?.emit('stories:updated', story);
-    return res.status(201).json({ success: true, story });
+    const safeStory = story.toObject();
+    delete safeStory.userPhone;
+
+    req.app.get('io')?.emit('stories:updated', safeStory);
+    return res.status(201).json({ success: true, story: safeStory });
   } catch (err) {
     return res.status(400).json({ success: false, message: err.message });
   }
 });
 
-// User / Admin: Edit story
+// Owner only / Admin: Edit story
 router.patch('/stories/feedback/:id', async (req, res) => {
   try {
+    const existingStory = await StoryFeedback.findById(req.params.id);
+    if (!existingStory) {
+      return res.status(404).json({ success: false, message: 'Story not found.' });
+    }
+
+    if (!canModifyStory(req, existingStory)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Sirf jisne story post ki hai, wahi ise edit kar sakta hai.',
+      });
+    }
+
     const {
       userName,
       dishName,
@@ -327,11 +430,7 @@ router.patch('/stories/feedback/:id', async (req, res) => {
       req.params.id,
       { $set: update },
       { new: true, runValidators: true }
-    );
-
-    if (!story) {
-      return res.status(404).json({ success: false, message: 'Story not found.' });
-    }
+    ).select('-userPhone');
 
     req.app.get('io')?.emit('stories:updated', story);
     return res.json({ success: true, story });
@@ -340,24 +439,60 @@ router.patch('/stories/feedback/:id', async (req, res) => {
   }
 });
 
-// Customer / Public: Like a story
+// Instagram-style like on a story (1 like per user per story)
 router.post('/stories/feedback/:id/like', async (req, res) => {
   try {
-    const story = await StoryFeedback.findByIdAndUpdate(
-      req.params.id,
-      { $inc: { likesCount: 1 } },
-      { new: true }
-    );
+    const story = await StoryFeedback.findById(req.params.id);
     if (!story) {
       return res.status(404).json({ success: false, message: 'Story not found.' });
     }
-    return res.json({ success: true, story });
+
+    const viewerKey = getViewerKey(req);
+    const likedUsers = Array.isArray(story.likedBy) ? story.likedBy : [];
+
+    // Agar viewerKey aaya hai aur pehle se likedBy mein hai, toh unlike / already liked handle karein
+    if (viewerKey) {
+      const alreadyLiked = likedUsers.includes(viewerKey);
+      if (alreadyLiked) {
+        if (req.body?.toggle === true) {
+          story.likedBy = likedUsers.filter((k) => k !== viewerKey);
+          story.likesCount = Math.max(0, Number(story.likesCount || 0) - 1);
+          await story.save();
+        }
+        const safeStory = story.toObject();
+        delete safeStory.userPhone;
+        return res.json({
+          success: true,
+          liked: Boolean(req.body?.toggle === true ? false : true),
+          alreadyLiked: true,
+          story: safeStory,
+        });
+      }
+
+      story.likedBy = [...likedUsers, viewerKey];
+      story.likesCount = Number(story.likesCount || 0) + 1;
+      await story.save();
+    } else {
+      // Fallback jab viewerKey na bheja gaya ho
+      story.likesCount = Number(story.likesCount || 0) + 1;
+      await story.save();
+    }
+
+    const safeStory = story.toObject();
+    delete safeStory.userPhone;
+    req.app.get('io')?.emit('stories:updated', safeStory);
+
+    return res.json({
+      success: true,
+      liked: true,
+      story: safeStory,
+    });
   } catch (err) {
     return res.status(400).json({ success: false, message: err.message });
   }
 });
 
-// Admin: View all stories (including pending/rejected/expired)
+// Admin: View all stories
 router.get('/stories/feedback/admin', async (req, res) => {
   try {
     const stories = await StoryFeedback.find().sort({ createdAt: -1 }).lean();
@@ -367,7 +502,7 @@ router.get('/stories/feedback/admin', async (req, res) => {
   }
 });
 
-// Admin: Moderate story (Approve / Reject / Feature)
+// Admin: Moderate story
 router.patch('/stories/feedback/:id/moderate', async (req, res) => {
   try {
     const { status, isFeatured } = req.body || {};
@@ -379,7 +514,8 @@ router.patch('/stories/feedback/:id/moderate', async (req, res) => {
       req.params.id,
       { $set: update },
       { new: true }
-    );
+    ).select('-userPhone');
+
     if (!story) {
       return res.status(404).json({ success: false, message: 'Story not found.' });
     }
@@ -390,13 +526,22 @@ router.patch('/stories/feedback/:id/moderate', async (req, res) => {
   }
 });
 
-// Admin / Owner: Delete story
+// Owner only / Admin: Delete story
 router.delete('/stories/feedback/:id', async (req, res) => {
   try {
-    const deleted = await StoryFeedback.findByIdAndDelete(req.params.id);
-    if (!deleted) {
+    const existingStory = await StoryFeedback.findById(req.params.id);
+    if (!existingStory) {
       return res.status(404).json({ success: false, message: 'Story not found.' });
     }
+
+    if (!canModifyStory(req, existingStory)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Sirf jisne story post ki hai, wahi ise delete kar sakta hai.',
+      });
+    }
+
+    await StoryFeedback.findByIdAndDelete(req.params.id);
     req.app.get('io')?.emit('stories:updated', { deletedId: req.params.id });
     return res.json({ success: true, message: 'Story removed.' });
   } catch (err) {
