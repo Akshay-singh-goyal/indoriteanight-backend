@@ -1,24 +1,18 @@
 const express = require('express');
 const multer = require('multer');
-const path = require('path');
-const fs = require('fs');
+const cloudinary = require('cloudinary').v2;
 const { Banner, StoryFeedback } = require('../models/BannerAndStory');
 
 const router = express.Router();
 
-const uploadDir = path.join(__dirname, '..', 'uploads', 'stories');
-fs.mkdirSync(uploadDir, { recursive: true });
-
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, uploadDir),
-  filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname || '.jpg').toLowerCase() || '.jpg';
-    cb(null, `story_${Date.now()}_${Math.round(Math.random() * 1e6)}${ext}`);
-  },
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+  api_key: process.env.CLOUDINARY_API_KEY,
+  api_secret: process.env.CLOUDINARY_API_SECRET,
 });
 
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB
   fileFilter: (req, file, cb) => {
     if (file.mimetype && file.mimetype.startsWith('image/')) {
@@ -29,18 +23,58 @@ const upload = multer({
   },
 });
 
-// Upload image from phone/device
+const uploadBufferToCloudinary = (fileBuffer, folder = 'chai_tapri/stories') =>
+  new Promise((resolve, reject) => {
+    if (
+      !process.env.CLOUDINARY_CLOUD_NAME ||
+      !process.env.CLOUDINARY_API_KEY ||
+      !process.env.CLOUDINARY_API_SECRET
+    ) {
+      return reject(new Error('Cloudinary environment variables are missing.'));
+    }
+
+    const stream = cloudinary.uploader.upload_stream(
+      {
+        folder,
+        resource_type: 'image',
+      },
+      (error, result) => {
+        if (error) return reject(error);
+        return resolve(result);
+      }
+    );
+
+    stream.end(fileBuffer);
+  });
+
+// Upload image from phone/device -> Cloudinary
 router.post('/upload/story-image', (req, res) => {
-  upload.single('image')(req, res, (err) => {
-    if (err) {
-      return res.status(400).json({ success: false, message: err.message });
+  upload.single('image')(req, res, async (err) => {
+    try {
+      if (err) {
+        return res.status(400).json({ success: false, message: err.message });
+      }
+      if (!req.file) {
+        return res.status(400).json({ success: false, message: 'No image file received.' });
+      }
+
+      const result = await uploadBufferToCloudinary(
+        req.file.buffer,
+        'chai_tapri/stories'
+      );
+
+      return res.status(201).json({
+        success: true,
+        imageUrl: result.secure_url,
+        publicId: result.public_id,
+      });
+    } catch (uploadErr) {
+      console.error('Cloudinary story upload error:', uploadErr);
+      return res.status(500).json({
+        success: false,
+        message: uploadErr.message || 'Image upload failed.',
+      });
     }
-    if (!req.file) {
-      return res.status(400).json({ success: false, message: 'No image file received.' });
-    }
-    const baseUrl = `${req.protocol}://${req.get('host')}`;
-    const imageUrl = `${baseUrl}/uploads/stories/${req.file.filename}`;
-    return res.status(201).json({ success: true, imageUrl });
   });
 });
 
