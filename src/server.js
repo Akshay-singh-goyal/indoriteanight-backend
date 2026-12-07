@@ -15,7 +15,10 @@ const PORT = process.env.PORT || 5000;
 const MONGODB_URI =
   process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/cloud_kitchen_erp';
 
-const allowedOrigins = (process.env.CLIENT_URL || 'http://localhost:5173')
+const allowedOrigins = (
+  process.env.CLIENT_URL ||
+  'https://indoriteanight.vercel.app,http://localhost:5173,http://localhost:3000'
+)
   .split(',')
   .map((url) => url.trim().replace(/\/+$/, ''))
   .filter(Boolean);
@@ -23,7 +26,27 @@ const allowedOrigins = (process.env.CLIENT_URL || 'http://localhost:5173')
 const isOriginAllowed = (origin) => {
   if (!origin) return true;
   const cleanedOrigin = origin.replace(/\/+$/, '');
-  return allowedOrigins.includes('*') || allowedOrigins.includes(cleanedOrigin);
+
+  if (allowedOrigins.includes('*') || allowedOrigins.includes(cleanedOrigin)) {
+    return true;
+  }
+
+  // Allow Vercel preview deployments for your app/project
+  try {
+    const { hostname, protocol } = new URL(cleanedOrigin);
+    if (
+      protocol === 'https:' &&
+      hostname.endsWith('.vercel.app') &&
+      (hostname.startsWith('indoriteanight') ||
+        hostname.includes('akshay-singh-goyals-projects'))
+    ) {
+      return true;
+    }
+  } catch (_) {
+    return false;
+  }
+
+  return false;
 };
 
 const app = express();
@@ -53,9 +76,11 @@ const io = new Server(server, {
       }
       return callback(new Error(`Socket CORS blocked for origin: ${origin}`));
     },
-    methods: ['GET', 'POST', 'PATCH', 'DELETE'],
+    methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'],
     credentials: true,
   },
+  pingTimeout: 25000,
+  pingInterval: 15000,
   transports: ['websocket', 'polling'],
 });
 
