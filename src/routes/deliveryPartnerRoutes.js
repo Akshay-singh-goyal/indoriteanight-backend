@@ -4,10 +4,20 @@ const { DeliveryPartner, DeliveryNotice } = require('../models/DeliveryPartnerSy
 
 const router = express.Router();
 
-// Apne existing Order model ka path adjust karein
+// Adjust path if Order model resides elsewhere
 const Order = mongoose.models.Order || require('../models/Order');
 
 const normalizePhone = (phone = '') => String(phone).replace(/\D/g, '').slice(-10);
+
+const isValidObjectId = (id) => mongoose.Types.ObjectId.isValid(String(id || ''));
+
+const ACTIVE_DELIVERY_STAGES = [
+  'Assigned',
+  'Accepted',
+  'ArrivedAtRestaurant',
+  'PickedUp',
+  'ReachedCustomer',
+];
 
 const STAGE_LABELS = {
   Assigned: 'Order Assigned to Delivery Partner',
@@ -56,10 +66,11 @@ router.post('/delivery-partners/register', async (req, res) => {
     }
 
     let partner = await DeliveryPartner.findOne({ phone: cleanPhone });
+
     if (partner) {
       partner.name = name.trim();
       partner.alternatePhone = normalizePhone(alternatePhone || '');
-      partner.vehicleType = vehicleType || partner.vehicleType;
+      partner.vehicleType = vehicleType || partner.vehicleType || 'Bike';
       partner.vehicleNumber = (vehicleNumber || '').trim().toUpperCase();
       partner.address = address.trim();
       partner.area = (area || 'Indore').trim();
@@ -98,8 +109,12 @@ router.get('/delivery-partners/by-phone/:phone', async (req, res) => {
   try {
     const cleanPhone = normalizePhone(req.params.phone);
     if (cleanPhone.length !== 10) {
-      return res.status(400).json({ success: false, message: 'Valid 10-digit phone number daalein.' });
+      return res.status(400).json({
+        success: false,
+        message: 'Valid 10-digit phone number daalein.',
+      });
     }
+
     const partner = await DeliveryPartner.findOne({ phone: cleanPhone }).lean();
     if (!partner) {
       return res.status(404).json({
@@ -108,6 +123,7 @@ router.get('/delivery-partners/by-phone/:phone', async (req, res) => {
         message: 'Partner registered nahi hai. Pehle registration karein.',
       });
     }
+
     return res.json({ success: true, partner });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
@@ -117,12 +133,31 @@ router.get('/delivery-partners/by-phone/:phone', async (req, res) => {
 // Toggle Online / Offline status
 router.patch('/delivery-partners/:id/status', async (req, res) => {
   try {
-    const { isOnline } = req.body || {};
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid partner ID.' });
+    }
+
+    const nextOnline = Boolean(req.body?.isOnline);
+
+    if (!nextOnline) {
+      const activeCount = await Order.countDocuments({
+        assignedPartnerId: req.params.id,
+        deliveryStage: { $in: ACTIVE_DELIVERY_STAGES },
+      });
+
+      if (activeCount > 0) {
+        return res.status(400).json({
+          success: false,
+          message: `${activeCount} active order complete karne ke baad hi OFFLINE ja sakte hain.`,
+        });
+      }
+    }
+
     const partner = await DeliveryPartner.findByIdAndUpdate(
       req.params.id,
       {
         $set: {
-          isOnline: Boolean(isOnline),
+          isOnline: nextOnline,
           lastActiveAt: new Date(),
         },
       },
@@ -149,6 +184,7 @@ router.get('/delivery-partners', async (req, res) => {
     if (req.query.onlineOnly === 'true') {
       filter.isOnline = true;
     }
+
     const partners = await DeliveryPartner.find(filter)
       .sort({ isOnline: -1, updatedAt: -1 })
       .lean();
@@ -163,10 +199,10 @@ router.get('/delivery-partners', async (req, res) => {
 router.post('/delivery-partners/assign-order', async (req, res) => {
   try {
     const { orderId, partnerId, riderPayout } = req.body || {};
-    if (!orderId || !partnerId) {
+    if (!orderId || !partnerId || !isValidObjectId(orderId) || !isValidObjectId(partnerId)) {
       return res.status(400).json({
         success: false,
-        message: 'orderId aur partnerId dono zaroori hain.',
+        message: 'Valid orderId aur partnerId dono zaroori hain.',
       });
     }
 
@@ -178,7 +214,6 @@ router.post('/delivery-partners/assign-order', async (req, res) => {
       });
     }
 
-    // Rule: Offline partner ko admin assign nahi kar sakta
     if (!partner.isOnline) {
       return res.status(400).json({
         success: false,
@@ -224,8 +259,11 @@ router.post('/delivery-partners/assign-order', async (req, res) => {
 
     const io = req.app.get('io');
     io?.emit('delivery:order_assigned', {
+      orderId: String(order._id),
+      orderNumber: order.orderNumber,
       partnerId: String(partner._id),
       order,
+      partner,
     });
     io?.emit('orders:updated', order);
     io?.emit('delivery:partners_updated', partner);
@@ -241,6 +279,10 @@ router.post('/delivery-partners/assign-order', async (req, res) => {
 // Partner: Get active orders, history, and noticeboard
 router.get('/delivery-partners/:id/dashboard', async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid partner ID.' });
+    }
+
     const partner = await DeliveryPartner.findById(req.params.id).lean();
     if (!partner) {
       return res.status(404).json({ success: false, message: 'Partner not found.' });
@@ -248,15 +290,7 @@ router.get('/delivery-partners/:id/dashboard', async (req, res) => {
 
     const activeOrders = await Order.find({
       assignedPartnerId: partner._id,
-      deliveryStage: {
-        $in: [
-          'Assigned',
-          'Accepted',
-          'ArrivedAtRestaurant',
-          'PickedUp',
-          'ReachedCustomer',
-        ],
-      },
+      deliveryStage: { $in: ACTIVE_DELIVERY_STAGES },
     })
       .sort({ createdAt: -1 })
       .lean();
@@ -290,6 +324,11 @@ router.get('/delivery-partners/:id/dashboard', async (req, res) => {
 // Partner: Accept / Reject / ArrivedAtRestaurant / PickedUp / ReachedCustomer / Delivered
 router.patch('/delivery-partners/:id/orders/:orderId/stage', async (req, res) => {
   try {
+    const { id, orderId } = req.params;
+    if (!isValidObjectId(id) || !isValidObjectId(orderId)) {
+      return res.status(400).json({ success: false, message: 'Invalid partner or order ID.' });
+    }
+
     const { stage, note } = req.body || {};
     const validStages = [
       'Accepted',
@@ -304,12 +343,12 @@ router.patch('/delivery-partners/:id/orders/:orderId/stage', async (req, res) =>
       return res.status(400).json({ success: false, message: 'Invalid delivery stage.' });
     }
 
-    const partner = await DeliveryPartner.findById(req.params.id);
+    const partner = await DeliveryPartner.findById(id);
     if (!partner) {
       return res.status(404).json({ success: false, message: 'Partner not found.' });
     }
 
-    const order = await Order.findById(req.params.orderId);
+    const order = await Order.findById(orderId);
     if (!order) {
       return res.status(404).json({ success: false, message: 'Order not found.' });
     }
@@ -333,7 +372,6 @@ router.patch('/delivery-partners/:id/orders/:orderId/stage', async (req, res) =>
     order.deliveryLogs = [...(order.deliveryLogs || []), logEntry];
 
     if (stage === 'Rejected') {
-      // Unassign so admin can assign to another online rider
       order.deliveryStage = 'Rejected';
       order.status = ORDER_STATUS_MAP.Rejected;
       order.assignedPartnerId = null;
@@ -399,6 +437,7 @@ router.post('/delivery-notices', async (req, res) => {
     if (!title?.trim() || !message?.trim()) {
       return res.status(400).json({ success: false, message: 'Title aur message required hai.' });
     }
+
     const notice = await DeliveryNotice.create({
       title: title.trim(),
       message: message.trim(),
@@ -406,6 +445,7 @@ router.post('/delivery-notices', async (req, res) => {
       bonusAmount: Number(bonusAmount) || 0,
       isActive: true,
     });
+
     req.app.get('io')?.emit('delivery:notices_updated', notice);
     return res.status(201).json({ success: true, notice });
   } catch (err) {
@@ -415,6 +455,9 @@ router.post('/delivery-notices', async (req, res) => {
 
 router.delete('/delivery-notices/:id', async (req, res) => {
   try {
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid notice ID.' });
+    }
     await DeliveryNotice.findByIdAndDelete(req.params.id);
     req.app.get('io')?.emit('delivery:notices_updated', { deletedId: req.params.id });
     return res.json({ success: true });

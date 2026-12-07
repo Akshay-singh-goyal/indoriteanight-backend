@@ -17,7 +17,7 @@ const MONGODB_URI =
 
 const allowedOrigins = (
   process.env.CLIENT_URL ||
-  'https://indoriteanight.vercel.app,http://localhost:5173,http://localhost:3000'
+  'https://indoriteanight.vercel.app,http://localhost:5173,https://localhost:5173,http://127.0.0.1:5173,http://localhost:3000'
 )
   .split(',')
   .map((url) => url.trim().replace(/\/+$/, ''))
@@ -31,9 +31,18 @@ const isOriginAllowed = (origin) => {
     return true;
   }
 
-  // Allow Vercel preview deployments for your app/project
   try {
     const { hostname, protocol } = new URL(cleanedOrigin);
+
+    // Allow both http and https on localhost / 127.0.0.1 for local development
+    if (
+      (hostname === 'localhost' || hostname === '127.0.0.1') &&
+      (protocol === 'http:' || protocol === 'https:')
+    ) {
+      return true;
+    }
+
+    // Allow Vercel production & preview deployments
     if (
       protocol === 'https:' &&
       hostname.endsWith('.vercel.app') &&
@@ -49,19 +58,21 @@ const isOriginAllowed = (origin) => {
   return false;
 };
 
+const corsOptions = {
+  origin(origin, callback) {
+    if (isOriginAllowed(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error(`HTTP CORS blocked for origin: ${origin}`));
+  },
+  methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
+  credentials: true,
+};
+
 const app = express();
 
-app.use(
-  cors({
-    origin(origin, callback) {
-      if (isOriginAllowed(origin)) {
-        return callback(null, true);
-      }
-      return callback(new Error(`HTTP CORS blocked for origin: ${origin}`));
-    },
-    credentials: true,
-  })
-);
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
 
 app.use(express.json({ limit: '5mb' }));
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
