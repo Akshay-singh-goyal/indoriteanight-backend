@@ -2,6 +2,8 @@ const mongoose = require('mongoose');
 
 const { Schema } = mongoose;
 
+const getModel = (name, schema) => mongoose.models[name] || mongoose.model(name, schema);
+
 const UserSchema = new Schema(
   {
     name: { type: String, required: true },
@@ -171,7 +173,11 @@ const OrderSchema = new Schema(
         'Confirmed',
         'Preparing',
         'Ready for Pickup',
+        'Rider Assigned',
+        'Rider Accepted',
+        'Rider at Kitchen',
         'Out for Delivery',
+        'Rider at Doorstep',
         'Delivered',
         'Cancelled',
         'Refunded',
@@ -200,6 +206,44 @@ const OrderSchema = new Schema(
     refundStatus: { type: String, default: 'None' },
     refundAmount: { type: Number, default: 0 },
     stockDeducted: { type: Boolean, default: false },
+    assignedPartnerId: {
+      type: Schema.Types.ObjectId,
+      ref: 'DeliveryPartner',
+      default: null,
+      index: true,
+    },
+    rider: {
+      partnerId: { type: String, default: '' },
+      name: { type: String, default: '' },
+      phone: { type: String, default: '' },
+      vehicleNumber: { type: String, default: '' },
+    },
+    deliveryStage: {
+      type: String,
+      enum: [
+        'Unassigned',
+        'Assigned',
+        'Accepted',
+        'Rejected',
+        'ArrivedAtRestaurant',
+        'PickedUp',
+        'ReachedCustomer',
+        'Delivered',
+      ],
+      default: 'Unassigned',
+      index: true,
+    },
+    riderPayout: { type: Number, default: 30 },
+    deliveryLogs: [
+      {
+        stage: { type: String, required: true },
+        label: { type: String, default: '' },
+        partnerId: { type: String, default: '' },
+        partnerName: { type: String, default: '' },
+        note: { type: String, default: '' },
+        timestamp: { type: Date, default: Date.now },
+      },
+    ],
     delivery: {
       mode: { type: String, default: 'Self Delivery' },
       partnerName: { type: String, default: '' },
@@ -355,25 +399,25 @@ const KitchenSettingsSchema = new Schema(
 );
 
 module.exports = {
-  User: mongoose.model('User', UserSchema),
-  Role: mongoose.model('Role', RoleSchema),
-  Category: mongoose.model('Category', CategorySchema),
-  Product: mongoose.model('Product', ProductSchema),
-  Ingredient: mongoose.model('Ingredient', IngredientSchema),
-  InventoryRecord: mongoose.model('InventoryRecord', InventoryRecordSchema),
-  Recipe: mongoose.model('Recipe', RecipeSchema),
-  Supplier: mongoose.model('Supplier', SupplierSchema),
-  Purchase: mongoose.model('Purchase', PurchaseSchema),
-  Customer: mongoose.model('Customer', CustomerSchema),
-  Order: mongoose.model('Order', OrderSchema),
-  Expense: mongoose.model('Expense', ExpenseSchema),
-  Payment: mongoose.model('Payment', PaymentSchema),
-  Refund: mongoose.model('Refund', RefundSchema),
-  Employee: mongoose.model('Employee', EmployeeSchema),
-  Attendance: mongoose.model('Attendance', AttendanceSchema),
-  Coupon: mongoose.model('Coupon', CouponSchema),
-  Notification: mongoose.model('Notification', NotificationSchema),
-  ActivityLog: mongoose.model('ActivityLog', ActivityLogSchema),
-  IntegrationConfig: mongoose.model('IntegrationConfig', IntegrationConfigSchema),
-  KitchenSettings: mongoose.model('KitchenSettings', KitchenSettingsSchema),
+  User: getModel('User', UserSchema),
+  Role: getModel('Role', RoleSchema),
+  Category: getModel('Category', CategorySchema),
+  Product: getModel('Product', ProductSchema),
+  Ingredient: getModel('Ingredient', IngredientSchema),
+  InventoryRecord: getModel('InventoryRecord', InventoryRecordSchema),
+  Recipe: getModel('Recipe', RecipeSchema),
+  Supplier: getModel('Supplier', SupplierSchema),
+  Purchase: getModel('Purchase', PurchaseSchema),
+  Customer: getModel('Customer', CustomerSchema),
+  Order: getModel('Order', OrderSchema),
+  Expense: getModel('Expense', ExpenseSchema),
+  Payment: getModel('Payment', PaymentSchema),
+  Refund: getModel('Refund', RefundSchema),
+  Employee: getModel('Employee', EmployeeSchema),
+  Attendance: getModel('Attendance', AttendanceSchema),
+  Coupon: getModel('Coupon', CouponSchema),
+  Notification: getModel('Notification', NotificationSchema),
+  ActivityLog: getModel('ActivityLog', ActivityLogSchema),
+  IntegrationConfig: getModel('IntegrationConfig', IntegrationConfigSchema),
+  KitchenSettings: getModel('KitchenSettings', KitchenSettingsSchema),
 };

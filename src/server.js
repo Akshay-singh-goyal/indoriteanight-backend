@@ -9,6 +9,7 @@ const { Server } = require('socket.io');
 const createRouter = require('./routes/apiRoutes');
 const createSupportRouter = require('./routes/supportRoutes');
 const bannerStoryRoutes = require('./routes/bannerStoryRoutes');
+const deliveryPartnerRoutes = require('./routes/deliveryPartnerRoutes');
 
 const PORT = process.env.PORT || 5000;
 const MONGODB_URI =
@@ -111,6 +112,7 @@ app.get('/api/health', (req, res) => {
 app.use('/api', createRouter(io));
 app.use('/api', bannerStoryRoutes);
 app.use('/api/support', createSupportRouter(io));
+app.use('/api', deliveryPartnerRoutes);
 
 // Unknown API routes ke liye clean JSON response
 app.use('/api', (req, res) => {
