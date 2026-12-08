@@ -375,20 +375,33 @@ const AttendanceSchema = new Schema(
   { timestamps: true }
 );
 
+const CouponItemRuleSchema = new Schema(
+  {
+    productId: { type: Schema.Types.ObjectId, ref: 'Product' },
+    sku: { type: String, trim: true, uppercase: true, default: '' },
+    productName: { type: String, trim: true, default: '' },
+    discountType: { type: String, enum: ['FLAT', 'PERCENTAGE'], default: 'FLAT' },
+    discountValue: { type: Number, default: 0, min: 0 },
+  },
+  { _id: false }
+);
+
 const CouponSchema = new Schema(
   {
     code: { type: String, required: true, unique: true, uppercase: true, trim: true },
     discountType: {
       type: String,
-      enum: ['PERCENTAGE', 'FLAT', 'BOGO', 'COMBO'],
+      enum: ['PERCENTAGE', 'FLAT', 'BOGO', 'COMBO', 'ITEM_WISE'],
       default: 'PERCENTAGE',
     },
-    discountValue: { type: Number, required: true },
-    minOrderValue: { type: Number, default: 0 },
-    maxDiscount: { type: Number, default: 500 },
+    discountValue: { type: Number, default: 0, min: 0 },
+    applyPerUnit: { type: Boolean, default: true },
+    itemRules: { type: [CouponItemRuleSchema], default: [] },
+    minOrderValue: { type: Number, default: 0, min: 0 },
+    maxDiscount: { type: Number, default: 500, min: 0 },
     firstOrderOnly: { type: Boolean, default: false },
-    usageLimit: { type: Number, default: 1000 },
-    usedCount: { type: Number, default: 0 },
+    usageLimit: { type: Number, default: 1000, min: 1 },
+    usedCount: { type: Number, default: 0, min: 0 },
     termsAndConditions: { type: String, default: '' },
     oneTimePerUser: { type: Boolean, default: true },
     usedByPhones: { type: [String], default: [] },

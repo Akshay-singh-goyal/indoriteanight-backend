@@ -1,4 +1,5 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const {
@@ -56,6 +57,116 @@ function normalizeTenDigitPhone(phone = '') {
 
 function escapeRegex(value = '') {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function sanitizeCouponItemRules(rawRules) {
+  if (!Array.isArray(rawRules)) return [];
+  return rawRules
+    .filter(
+      (r) =>
+        r &&
+        Number(r.discountValue) > 0 &&
+        (r.productId || r.sku || r.productName)
+    )
+    .map((r) => ({
+      ...(r.productId && mongoose.Types.ObjectId.isValid(String(r.productId))
+        ? { productId: r.productId }
+        : {}),
+      sku: String(r.sku || '').trim().toUpperCase(),
+      productName: String(r.productName || r.sku || '').trim(),
+      discountType: r.discountType === 'PERCENTAGE' ? 'PERCENTAGE' : 'FLAT',
+      discountValue: Math.max(0, Number(r.discountValue) || 0),
+    }));
+}
+
+async function calculateCouponDiscount(coupon, subtotal, cartItems = [], ProductModel = Product) {
+  const safeSubtotal = Math.max(0, Number(subtotal || 0));
+  if (!coupon) return { discountAmount: 0, breakdown: [], hasEligibleItems: false };
+
+  if (coupon.discountType === 'ITEM_WISE') {
+    const rules = Array.isArray(coupon.itemRules) ? coupon.itemRules : [];
+    const applyPerUnit = coupon.applyPerUnit !== false;
+
+    const validIds = (cartItems || [])
+      .map((i) => i?.productId?._id || i?.productId || i?._id || i?.id)
+      .filter((id) => mongoose.Types.ObjectId.isValid(String(id || '')));
+
+    const dbProducts =
+      validIds.length > 0 && ProductModel
+        ? await ProductModel.find({ _id: { $in: validIds } }).select('sku name price').lean()
+        : [];
+
+    const prodMap = new Map(dbProducts.map((p) => [String(p._id), p]));
+
+    let totalDisc = 0;
+    const breakdown = [];
+
+    for (const item of cartItems || []) {
+      const itemPid = String(
+        item?.productId?._id || item?.productId || item?._id || item?.id || ''
+      );
+      const dbProd = prodMap.get(itemPid);
+
+      const itemSku = String(item?.sku || dbProd?.sku || '')
+        .trim()
+        .toUpperCase();
+      const itemName = String(item?.name || dbProd?.name || '')
+        .trim()
+        .toLowerCase();
+
+      const matchedRule = rules.find(
+        (r) =>
+          (r.sku && itemSku && String(r.sku).trim().toUpperCase() === itemSku) ||
+          (r.productId && itemPid && String(r.productId) === itemPid) ||
+          (r.productName &&
+            itemName &&
+            String(r.productName).trim().toLowerCase() === itemName)
+      );
+      if (!matchedRule) continue;
+
+      const qty = Math.max(1, Number(item?.qty ?? item?.quantity ?? 1) || 1);
+      const unitPrice = Math.max(0, Number(item?.price ?? dbProd?.price ?? 0) || 0);
+      const lineTotal = unitPrice * qty;
+
+      let itemDisc =
+        matchedRule.discountType === 'PERCENTAGE'
+          ? Math.round((lineTotal * Number(matchedRule.discountValue || 0)) / 100)
+          : Number(matchedRule.discountValue || 0) * (applyPerUnit ? qty : 1);
+
+      itemDisc = Math.min(lineTotal, Math.max(0, itemDisc));
+      if (itemDisc > 0) {
+        totalDisc += itemDisc;
+        breakdown.push({
+          name: item?.name || matchedRule.productName || dbProd?.name || 'Item',
+          sku: itemSku,
+          qty,
+          discount: itemDisc,
+        });
+      }
+    }
+
+    if (Number(coupon.maxDiscount || 0) > 0) {
+      totalDisc = Math.min(totalDisc, Number(coupon.maxDiscount));
+    }
+    totalDisc = Math.max(0, Math.min(totalDisc, safeSubtotal));
+
+    return {
+      discountAmount: totalDisc,
+      breakdown,
+      hasEligibleItems: breakdown.length > 0,
+    };
+  }
+
+  let disc =
+    coupon.discountType === 'FLAT'
+      ? Number(coupon.discountValue || 0)
+      : Math.round((safeSubtotal * Number(coupon.discountValue || 0)) / 100);
+
+  if (Number(coupon.maxDiscount || 0) > 0) {
+    disc = Math.min(disc, Number(coupon.maxDiscount));
+  }
+  disc = Math.max(0, Math.min(disc, safeSubtotal));
+  return { discountAmount: disc, breakdown: [], hasEligibleItems: true };
 }
 
 async function generateUniqueOrderNumber() {
@@ -392,7 +503,7 @@ function createRouter(io) {
   // ==================== COUPON VALIDATION & CRUD ====================
   router.post('/coupons/validate', async (req, res) => {
     try {
-      const { code, subtotal = 0, phone = '' } = req.body || {};
+      const { code, subtotal = 0, phone = '', items = [] } = req.body || {};
       const cleanCode = String(code || '').trim().toUpperCase();
       const cleanPhone = normalizeTenDigitPhone(phone);
 
@@ -405,7 +516,17 @@ function createRouter(io) {
       if (coupon.expiryDate && new Date(coupon.expiryDate) < new Date()) {
         return res.status(400).json({ success: false, message: 'Coupon has expired.' });
       }
-      if (Number(subtotal) < Number(coupon.minOrderValue || 0)) {
+
+      const computedItemsSubtotal = Array.isArray(items)
+        ? items.reduce(
+            (sum, i) =>
+              sum + Math.max(0, Number(i?.price || 0)) * Math.max(1, Number(i?.qty ?? i?.quantity ?? 1) || 1),
+            0
+          )
+        : 0;
+      const effectiveSubtotal = Number(subtotal) > 0 ? Number(subtotal) : computedItemsSubtotal;
+
+      if (effectiveSubtotal < Number(coupon.minOrderValue || 0)) {
         return res.status(400).json({
           success: false,
           message: `Minimum order value is ₹${coupon.minOrderValue}.`,
@@ -454,23 +575,29 @@ function createRouter(io) {
         }
       }
 
-      let discountAmount = 0;
-      if (coupon.discountType === 'FLAT') {
-        discountAmount = Number(coupon.discountValue || 0);
-      } else {
-        discountAmount = Math.round((Number(subtotal) * Number(coupon.discountValue || 0)) / 100);
+      const calc = await calculateCouponDiscount(coupon, effectiveSubtotal, items, Product);
+
+      if (coupon.discountType === 'ITEM_WISE' && !calc.hasEligibleItems) {
+        const eligibleLabels = (coupon.itemRules || [])
+          .map((r) => r.productName || r.sku)
+          .filter(Boolean);
+        return res.status(400).json({
+          success: false,
+          message: eligibleLabels.length
+            ? `Coupon ${coupon.code} sirf in items par valid hai: ${eligibleLabels.join(', ')}`
+            : `Coupon ${coupon.code} aapke cart ke kisi item par valid nahi hai.`,
+        });
       }
-      if (coupon.maxDiscount > 0) {
-        discountAmount = Math.min(discountAmount, Number(coupon.maxDiscount));
-      }
-      discountAmount = Math.max(0, Math.min(discountAmount, Number(subtotal)));
 
       return res.json({
         success: true,
         coupon: {
           code: coupon.code,
-          discountAmount,
+          discountAmount: calc.discountAmount,
           discountType: coupon.discountType,
+          applyPerUnit: coupon.applyPerUnit !== false,
+          itemRules: coupon.itemRules || [],
+          breakdown: calc.breakdown,
           oneTimePerUser: coupon.oneTimePerUser !== false,
           termsAndConditions: coupon.termsAndConditions || '',
         },
@@ -496,9 +623,24 @@ function createRouter(io) {
       if (!cleanCode) {
         return res.status(400).json({ success: false, message: 'Coupon code is required.' });
       }
+
+      const discountType = String(body.discountType || 'PERCENTAGE').trim().toUpperCase();
+      const itemRules = discountType === 'ITEM_WISE' ? sanitizeCouponItemRules(body.itemRules) : [];
+
+      if (discountType === 'ITEM_WISE' && itemRules.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'Item-Wise coupon ke liye kam se kam 1 valid item discount rule zaroori hai.',
+        });
+      }
+
       const coupon = await Coupon.create({
         ...body,
         code: cleanCode,
+        discountType,
+        discountValue: discountType === 'ITEM_WISE' ? 0 : Number(body.discountValue) || 0,
+        applyPerUnit: body.applyPerUnit !== false,
+        itemRules,
         oneTimePerUser: body.oneTimePerUser !== false,
         termsAndConditions: String(body.termsAndConditions || '').trim(),
       });
@@ -512,6 +654,12 @@ function createRouter(io) {
     try {
       const updates = { ...(req.body || {}) };
       if (updates.code) updates.code = String(updates.code).trim().toUpperCase();
+      if (updates.discountType) {
+        updates.discountType = String(updates.discountType).trim().toUpperCase();
+      }
+      if (updates.itemRules !== undefined) {
+        updates.itemRules = sanitizeCouponItemRules(updates.itemRules);
+      }
       const coupon = await Coupon.findByIdAndUpdate(
         req.params.id,
         { $set: updates },
@@ -632,22 +780,27 @@ function createRouter(io) {
       const source = body.source || 'Own Website';
 
       const productIds = rawItems
-        .map((i) => i?.productId || i?._id || i?.id)
-        .filter(Boolean);
+        .map((i) => i?.productId?._id || i?.productId || i?._id || i?.id)
+        .filter((id) => mongoose.Types.ObjectId.isValid(String(id || '')));
+
       const productDocs = productIds.length
         ? await Product.find({ _id: { $in: productIds } }).lean()
         : [];
-      const costMap = new Map(productDocs.map((p) => [String(p._id), Number(p.foodCost || 0)]));
+      const prodByIdMap = new Map(productDocs.map((p) => [String(p._id), p]));
 
       const enrichedItems = rawItems
         .map((it) => {
-          const prodId = String(it?.productId || it?._id || it?.id || '').trim();
+          const prodId = String(
+            it?.productId?._id || it?.productId || it?._id || it?.id || ''
+          ).trim();
+          const prodDoc = prodByIdMap.get(prodId);
           return {
             productId: prodId,
-            name: String(it?.name || '').trim(),
+            sku: String(it?.sku || prodDoc?.sku || '').trim().toUpperCase(),
+            name: String(it?.name || prodDoc?.name || '').trim(),
             qty: Math.max(1, Math.floor(Number(it?.qty ?? it?.quantity ?? 1) || 1)),
-            price: Math.max(0, Number(it?.price) || 0),
-            foodCost: costMap.get(prodId) || Math.max(0, Number(it?.foodCost) || 0),
+            price: Math.max(0, Number(it?.price ?? prodDoc?.price ?? 0) || 0),
+            foodCost: Number(prodDoc?.foodCost || 0) || Math.max(0, Number(it?.foodCost) || 0),
             variant: String(it?.variant || '').trim(),
             addOns: Array.isArray(it?.addOns) ? it.addOns : [],
             note: String(it?.note ?? it?.notes ?? '').trim(),
@@ -765,7 +918,7 @@ function createRouter(io) {
         });
       }
 
-      // 3. Pricing & Coupon calculation
+      // 3. Pricing & Coupon calculation (supports FLAT, PERCENTAGE, ITEM_WISE with SKU matching)
       const subtotal = enrichedItems.reduce((sum, i) => sum + i.price * i.qty, 0);
       let discountAmount = 0;
       let appliedCouponCode = '';
@@ -830,14 +983,20 @@ function createRouter(io) {
           }
         }
 
-        discountAmount =
-          coupon.discountType === 'FLAT'
-            ? Number(coupon.discountValue || 0)
-            : Math.round((subtotal * Number(coupon.discountValue || 0)) / 100);
-        if (coupon.maxDiscount > 0) {
-          discountAmount = Math.min(discountAmount, Number(coupon.maxDiscount));
+        const couponCalc = await calculateCouponDiscount(coupon, subtotal, enrichedItems, Product);
+        if (coupon.discountType === 'ITEM_WISE' && !couponCalc.hasEligibleItems) {
+          const eligibleLabels = (coupon.itemRules || [])
+            .map((r) => r.productName || r.sku)
+            .filter(Boolean);
+          return res.status(400).json({
+            success: false,
+            message: eligibleLabels.length
+              ? `Coupon ${cleanCode} sirf in items par valid hai: ${eligibleLabels.join(', ')}`
+              : `Coupon ${cleanCode} aapke cart ke kisi item par valid nahi hai.`,
+          });
         }
-        discountAmount = Math.max(0, Math.min(discountAmount, subtotal));
+
+        discountAmount = couponCalc.discountAmount;
         appliedCouponCode = coupon.code;
       } else if (body.discountAmount !== undefined || body.discount !== undefined) {
         discountAmount = Math.max(
@@ -1209,7 +1368,6 @@ function createRouter(io) {
       const actorName = order.customerSnapshot?.name || 'Customer';
       order.statusHistory = Array.isArray(order.statusHistory) ? order.statusHistory : [];
 
-      // 1. Switch UPI order to Cash on Delivery (Pay Later -> COD)
       if (normalizedMethod === 'COD') {
         const codStatus = String(paymentStatus || status || 'Pending (COD)').trim();
 
@@ -1249,7 +1407,6 @@ function createRouter(io) {
         return res.json({ success: true, order: freshOrder || order });
       }
 
-      // 2. Normal UPI payment submission / admin verification
       const requestedStatus = String(paymentStatus || status || 'Pending Verification').trim();
       const authHeader = String(req.headers.authorization || '');
       let isAdminActor = false;
