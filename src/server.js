@@ -6,13 +6,13 @@ const cors = require('cors');
 const mongoose = require('mongoose');
 const { Server } = require('socket.io');
 
-// const createOrderRoutes = require('./routes/orderRoutes');
-// const { startAutoCancelJob } = createOrderRoutes;
 const storeSettingsRoutes = require('./routes/storeSettingsRoutes');
 const createRouter = require('./routes/apiRoutes');
 const createSupportRouter = require('./routes/supportRoutes');
 const bannerStoryRoutes = require('./routes/bannerStoryRoutes');
 const deliveryPartnerRoutes = require('./routes/deliveryPartnerRoutes');
+
+const { startAutoCancelJob } = createRouter;
 
 const PORT = process.env.PORT || 5000;
 const MONGODB_URI =
@@ -38,7 +38,7 @@ const isOriginAllowed = (origin) => {
     const { hostname, protocol } = new URL(cleanedOrigin);
 
     if (
-      (hostname === 'localhost' || hostname === '127.0.0.1') &&
+      (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1') &&
       (protocol === 'http:' || protocol === 'https:')
     ) {
       return true;
@@ -67,15 +67,17 @@ const corsOptions = {
     return callback(new Error(`HTTP CORS blocked for origin: ${origin}`));
   },
   methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
   credentials: true,
 };
 
 const app = express();
 
 app.use(cors(corsOptions));
-app.options('*', cors(corsOptions));
+app.options(/.*/, cors(corsOptions));
 
 app.use(express.json({ limit: '5mb' }));
+app.use(express.urlencoded({ extended: true, limit: '5mb' }));
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
 const server = http.createServer(app);
@@ -123,20 +125,36 @@ io.on('connection', (socket) => {
     }
   });
 
+  socket.on('order:subscribe', (payload = {}) => {
+    const orderNumber = String(payload?.orderNumber || payload || '').trim();
+    if (orderNumber) {
+      socket.join(`order_number_${orderNumber.toUpperCase()}`);
+    }
+  });
+
   socket.on('orders:join_admin', () => {
     socket.join('admin_orders_room');
+  });
+
+  socket.on('delivery:join_partner', (payload = {}) => {
+    const partnerId = String(payload?.partnerId || payload || '').trim();
+    if (partnerId) {
+      socket.join(`partner_${partnerId}`);
+    }
   });
 
   socket.on('support:join_admin', () => {
     socket.join('admin_support_room');
   });
 
-  socket.on('support:join_ticket', (payload = {}) => {
+  const handleJoinTicket = (payload = {}) => {
     const ticketId = typeof payload === 'string' ? payload : payload.ticketId;
     if (ticketId) {
       socket.join(`ticket_${String(ticketId)}`);
     }
-  });
+  };
+  socket.on('support:join_ticket', handleJoinTicket);
+  socket.on('join_ticket', handleJoinTicket);
 
   socket.on('support:leave_ticket', (payload = {}) => {
     const ticketId = typeof payload === 'string' ? payload : payload.ticketId;
@@ -159,8 +177,7 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-// Mount dedicated routers before general apiRouter
-// app.use('/api', createOrderRoutes(io));
+// Mount routers
 app.use('/api', storeSettingsRoutes);
 app.use('/api', createRouter(io));
 app.use('/api', bannerStoryRoutes);
@@ -168,13 +185,20 @@ app.use('/api/support', createSupportRouter(io));
 app.use('/api', deliveryPartnerRoutes);
 
 app.use('/api', (req, res) => {
-  res.status(404).json({ ok: false, error: 'API route not found' });
+  res.status(404).json({
+    success: false,
+    ok: false,
+    message: `API route not found: ${req.method} ${req.originalUrl}`,
+    error: 'API route not found',
+  });
 });
 
 app.use((err, req, res, next) => {
   console.error('Server error:', err.message);
   res.status(err.status || err.statusCode || 500).json({
+    success: false,
     ok: false,
+    message: err.message || 'Internal Server Error',
     error: err.message || 'Internal Server Error',
   });
 });

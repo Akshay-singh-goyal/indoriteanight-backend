@@ -4,12 +4,69 @@ const { DeliveryPartner, DeliveryNotice } = require('../models/DeliveryPartnerSy
 
 const router = express.Router();
 
-// Adjust path if Order model resides elsewhere
-const Order = mongoose.models.Order || require('../models/Order');
+function getOrderModel() {
+  if (mongoose.models.Order) return mongoose.models.Order;
+  try {
+    const models = require('../models/Models');
+    if (models?.Order) return models.Order;
+  } catch (_) {
+    // ignore if Models.js path differs
+  }
+  try {
+    return require('../models/Order');
+  } catch (_) {
+    return null;
+  }
+}
 
-const normalizePhone = (phone = '') => String(phone).replace(/\D/g, '').slice(-10);
+function getDeductRecipeHelper() {
+  try {
+    const bl = require('../utils/businessLogic');
+    return typeof bl?.deductRecipeStockOnce === 'function' ? bl.deductRecipeStockOnce : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+const normalizePhone = (phone = '') => String(phone || '').replace(/\D/g, '').slice(-10);
 
 const isValidObjectId = (id) => mongoose.Types.ObjectId.isValid(String(id || ''));
+
+function parseOnlineFlag(body = {}) {
+  const raw =
+    body.isOnline !== undefined
+      ? body.isOnline
+      : body.onlineStatus !== undefined
+      ? body.onlineStatus
+      : body.status;
+
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'number') return raw === 1;
+  if (raw === undefined || raw === null) return null;
+
+  const str = String(raw).trim().toLowerCase();
+  if (['true', '1', 'online', 'yes'].includes(str)) return true;
+  if (['false', '0', 'offline', 'no'].includes(str)) return false;
+  return null;
+}
+
+function normalizePartnerResponse(partnerDoc) {
+  if (!partnerDoc) return null;
+  const obj = typeof partnerDoc.toObject === 'function' ? partnerDoc.toObject() : { ...partnerDoc };
+  const resolvedOnline =
+    obj.isOnline !== undefined
+      ? Boolean(obj.isOnline === true || obj.isOnline === 'true')
+      : String(obj.status || obj.onlineStatus || '').trim().toLowerCase() === 'online';
+
+  return {
+    ...obj,
+    isOnline: resolvedOnline,
+    status: obj.status || (resolvedOnline ? 'Online' : 'Offline'),
+    isRegistered: obj.isRegistered !== false,
+    totalDeliveredCount: Number(obj.totalDeliveredCount ?? obj.totalDeliveries ?? 0),
+    totalEarnings: Number(obj.totalEarnings ?? 0),
+  };
+}
 
 const ACTIVE_DELIVERY_STAGES = [
   'Assigned',
@@ -18,6 +75,8 @@ const ACTIVE_DELIVERY_STAGES = [
   'PickedUp',
   'ReachedCustomer',
 ];
+
+const TERMINAL_ORDER_STATUSES = ['Delivered', 'Cancelled', 'Rejected', 'Refunded'];
 
 const STAGE_LABELS = {
   Assigned: 'Order Assigned to Delivery Partner',
@@ -41,7 +100,6 @@ const ORDER_STATUS_MAP = {
 
 // ==================== 1. REGISTRATION & PROFILE ====================
 
-// Register or update delivery partner profile (First time registration)
 router.post('/delivery-partners/register', async (req, res) => {
   try {
     const {
@@ -65,21 +123,32 @@ router.post('/delivery-partners/register', async (req, res) => {
       });
     }
 
-    let partner = await DeliveryPartner.findOne({ phone: cleanPhone });
+    let partner = await DeliveryPartner.findOne({
+      $or: [{ phone: cleanPhone }, { phone: new RegExp(`${cleanPhone}$`) }],
+    });
 
     if (partner) {
-      partner.name = name.trim();
-      partner.alternatePhone = normalizePhone(alternatePhone || '');
-      partner.vehicleType = vehicleType || partner.vehicleType || 'Bike';
-      partner.vehicleNumber = (vehicleNumber || '').trim().toUpperCase();
-      partner.address = address.trim();
-      partner.area = (area || 'Indore').trim();
-      partner.upiId = (upiId || '').trim();
-      partner.emergencyContactName = (emergencyContactName || '').trim();
-      partner.emergencyContactPhone = normalizePhone(emergencyContactPhone || '');
-      partner.isRegistered = true;
-      partner.lastActiveAt = new Date();
-      await partner.save();
+      partner = await DeliveryPartner.findByIdAndUpdate(
+        partner._id,
+        {
+          $set: {
+            name: name.trim(),
+            phone: cleanPhone,
+            alternatePhone: normalizePhone(alternatePhone || ''),
+            vehicleType: vehicleType || partner.vehicleType || 'Bike',
+            vehicleNumber: (vehicleNumber || '').trim().toUpperCase(),
+            address: address.trim(),
+            area: (area || 'Indore').trim(),
+            upiId: (upiId || '').trim(),
+            emergencyContactName: (emergencyContactName || '').trim(),
+            emergencyContactPhone: normalizePhone(emergencyContactPhone || ''),
+            isRegistered: true,
+            isActive: true,
+            lastActiveAt: new Date(),
+          },
+        },
+        { new: true, strict: false }
+      );
     } else {
       partner = await DeliveryPartner.create({
         name: name.trim(),
@@ -94,17 +163,19 @@ router.post('/delivery-partners/register', async (req, res) => {
         emergencyContactPhone: normalizePhone(emergencyContactPhone || ''),
         isRegistered: true,
         isOnline: false,
+        status: 'Offline',
+        isActive: true,
       });
     }
 
-    req.app.get('io')?.emit('delivery:partners_updated', partner);
-    return res.status(201).json({ success: true, partner });
+    const normalized = normalizePartnerResponse(partner);
+    req.app.get('io')?.emit('delivery:partners_updated', normalized);
+    return res.status(201).json({ success: true, partner: normalized });
   } catch (err) {
     return res.status(400).json({ success: false, message: err.message });
   }
 });
 
-// Login / Fetch partner by phone
 router.get('/delivery-partners/by-phone/:phone', async (req, res) => {
   try {
     const cleanPhone = normalizePhone(req.params.phone);
@@ -115,7 +186,10 @@ router.get('/delivery-partners/by-phone/:phone', async (req, res) => {
       });
     }
 
-    const partner = await DeliveryPartner.findOne({ phone: cleanPhone }).lean();
+    const partner = await DeliveryPartner.findOne({
+      $or: [{ phone: cleanPhone }, { phone: new RegExp(`${cleanPhone}$`) }],
+    }).lean();
+
     if (!partner) {
       return res.status(404).json({
         success: false,
@@ -124,25 +198,33 @@ router.get('/delivery-partners/by-phone/:phone', async (req, res) => {
       });
     }
 
-    return res.json({ success: true, partner });
+    return res.json({ success: true, partner: normalizePartnerResponse(partner) });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
   }
 });
 
-// Toggle Online / Offline status
-router.patch('/delivery-partners/:id/status', async (req, res) => {
+// Toggle Online / Offline status (supports PATCH, PUT, POST)
+const handleTogglePartnerStatus = async (req, res) => {
   try {
     if (!isValidObjectId(req.params.id)) {
       return res.status(400).json({ success: false, message: 'Invalid partner ID.' });
     }
 
-    const nextOnline = Boolean(req.body?.isOnline);
+    const nextOnline = parseOnlineFlag(req.body || {});
+    if (nextOnline === null) {
+      return res.status(400).json({
+        success: false,
+        message: 'isOnline boolean value request body me zaroori hai.',
+      });
+    }
 
-    if (!nextOnline) {
+    const Order = getOrderModel();
+    if (!nextOnline && Order) {
       const activeCount = await Order.countDocuments({
         assignedPartnerId: req.params.id,
         deliveryStage: { $in: ACTIVE_DELIVERY_STAGES },
+        status: { $nin: TERMINAL_ORDER_STATUSES },
       });
 
       if (activeCount > 0) {
@@ -153,51 +235,62 @@ router.patch('/delivery-partners/:id/status', async (req, res) => {
       }
     }
 
-    const partner = await DeliveryPartner.findByIdAndUpdate(
+    const updated = await DeliveryPartner.findByIdAndUpdate(
       req.params.id,
       {
         $set: {
           isOnline: nextOnline,
+          status: nextOnline ? 'Online' : 'Offline',
+          isRegistered: true,
           lastActiveAt: new Date(),
         },
       },
-      { new: true }
-    );
+      { new: true, strict: false }
+    ).lean();
 
-    if (!partner) {
+    if (!updated) {
       return res.status(404).json({ success: false, message: 'Delivery partner not found.' });
     }
 
-    req.app.get('io')?.emit('delivery:partners_updated', partner);
-    return res.json({ success: true, partner });
+    const normalized = normalizePartnerResponse({ ...updated, isOnline: nextOnline });
+    req.app.get('io')?.emit('delivery:partners_updated', normalized);
+    return res.json({ success: true, partner: normalized });
   } catch (err) {
     return res.status(400).json({ success: false, message: err.message });
   }
-});
+};
+
+router.patch('/delivery-partners/:id/status', handleTogglePartnerStatus);
+router.put('/delivery-partners/:id/status', handleTogglePartnerStatus);
+router.post('/delivery-partners/:id/status', handleTogglePartnerStatus);
 
 // ==================== 2. ADMIN: LIST & ASSIGN ====================
 
-// Admin: Get all registered partners (shows Online & Offline status clearly)
 router.get('/delivery-partners', async (req, res) => {
   try {
-    const filter = { isRegistered: true };
+    const filter = { isRegistered: { $ne: false } };
     if (req.query.onlineOnly === 'true') {
-      filter.isOnline = true;
+      filter.$or = [{ isOnline: true }, { status: 'Online' }];
     }
 
-    const partners = await DeliveryPartner.find(filter)
+    const rawPartners = await DeliveryPartner.find(filter)
       .sort({ isOnline: -1, updatedAt: -1 })
       .lean();
 
+    const partners = rawPartners.map(normalizePartnerResponse);
     return res.json({ success: true, partners });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
   }
 });
 
-// Admin: Assign an order to an ONLINE registered partner only
 router.post('/delivery-partners/assign-order', async (req, res) => {
   try {
+    const Order = getOrderModel();
+    if (!Order) {
+      return res.status(500).json({ success: false, message: 'Order model not loaded.' });
+    }
+
     const { orderId, partnerId, riderPayout } = req.body || {};
     if (!orderId || !partnerId || !isValidObjectId(orderId) || !isValidObjectId(partnerId)) {
       return res.status(400).json({
@@ -206,18 +299,19 @@ router.post('/delivery-partners/assign-order', async (req, res) => {
       });
     }
 
-    const partner = await DeliveryPartner.findById(partnerId);
-    if (!partner || !partner.isRegistered) {
+    const rawPartner = await DeliveryPartner.findById(partnerId).lean();
+    if (!rawPartner || rawPartner.isRegistered === false) {
       return res.status(404).json({
         success: false,
         message: 'Registered delivery partner nahi mila.',
       });
     }
 
-    if (!partner.isOnline) {
+    const partnerNorm = normalizePartnerResponse(rawPartner);
+    if (!partnerNorm.isOnline) {
       return res.status(400).json({
         success: false,
-        message: `${partner.name} abhi OFFLINE hai. Sirf ONLINE partner ko hi order assign kar sakte hain.`,
+        message: `${partnerNorm.name} abhi OFFLINE hai. Sirf ONLINE partner ko hi order assign kar sakte hain.`,
       });
     }
 
@@ -234,41 +328,68 @@ router.post('/delivery-partners/assign-order', async (req, res) => {
     const logEntry = {
       stage: 'Assigned',
       label: STAGE_LABELS.Assigned,
-      partnerId: String(partner._id),
-      partnerName: partner.name,
-      note: `Assigned to ${partner.name} (${partner.phone})`,
+      partnerId: String(partnerNorm._id),
+      partnerName: partnerNorm.name,
+      note: `Assigned to ${partnerNorm.name} (${partnerNorm.phone})`,
       timestamp: new Date(),
     };
 
-    order.assignedPartnerId = partner._id;
+    order.assignedPartnerId = partnerNorm._id;
     order.rider = {
-      partnerId: String(partner._id),
-      name: partner.name,
-      phone: partner.phone,
-      vehicleNumber: partner.vehicleNumber || '',
+      partnerId: String(partnerNorm._id),
+      name: partnerNorm.name,
+      phone: partnerNorm.phone,
+      vehicleNumber: partnerNorm.vehicleNumber || '',
+    };
+    order.delivery = {
+      ...(order.delivery || {}),
+      mode: order.delivery?.mode || 'Self Delivery',
+      partnerId: String(partnerNorm._id),
+      partnerName: partnerNorm.name,
+      partnerPhone: partnerNorm.phone,
+      vehicleNumber: partnerNorm.vehicleNumber || '',
     };
     order.riderPayout = payoutAmount;
     order.deliveryStage = 'Assigned';
     order.status = ORDER_STATUS_MAP.Assigned;
     order.deliveryLogs = [...(order.deliveryLogs || []), logEntry];
+    order.statusHistory = [
+      ...(order.statusHistory || []),
+      {
+        status: ORDER_STATUS_MAP.Assigned,
+        by: 'Admin',
+        note: `Assigned to ${partnerNorm.name} (${partnerNorm.phone})`,
+        at: new Date(),
+      },
+    ];
     await order.save();
 
-    partner.currentOrderId = order._id;
-    partner.lastActiveAt = new Date();
-    await partner.save();
+    const updatedPartner = await DeliveryPartner.findByIdAndUpdate(
+      partnerNorm._id,
+      {
+        $set: {
+          currentOrderId: order._id,
+          lastActiveAt: new Date(),
+        },
+      },
+      { new: true, strict: false }
+    ).lean();
 
+    const freshOrder = await Order.findById(order._id).lean();
+    const normalizedPartner = normalizePartnerResponse(updatedPartner || partnerNorm);
     const io = req.app.get('io');
     io?.emit('delivery:order_assigned', {
       orderId: String(order._id),
       orderNumber: order.orderNumber,
-      partnerId: String(partner._id),
-      order,
-      partner,
+      partnerId: String(normalizedPartner._id),
+      order: freshOrder || order,
+      partner: normalizedPartner,
     });
-    io?.emit('orders:updated', order);
-    io?.emit('delivery:partners_updated', partner);
+    io?.emit('order:updated', freshOrder || order);
+    io?.emit('orders:updated', freshOrder || order);
+    io?.emit('delivery:partners_updated', normalizedPartner);
 
-    return res.json({ success: true, order, partner });
+    return res.json({ success: true, order: freshOrder || order, partner: normalizedPartner });
   } catch (err) {
     return res.status(400).json({ success: false, message: err.message });
   }
@@ -276,7 +397,6 @@ router.post('/delivery-partners/assign-order', async (req, res) => {
 
 // ==================== 3. PARTNER DASHBOARD, ACTIONS & HISTORY ====================
 
-// Partner: Get active orders, history, and noticeboard
 router.get('/delivery-partners/:id/dashboard', async (req, res) => {
   try {
     if (!isValidObjectId(req.params.id)) {
@@ -288,22 +408,28 @@ router.get('/delivery-partners/:id/dashboard', async (req, res) => {
       return res.status(404).json({ success: false, message: 'Partner not found.' });
     }
 
-    const activeOrders = await Order.find({
-      assignedPartnerId: partner._id,
-      deliveryStage: { $in: ACTIVE_DELIVERY_STAGES },
-    })
-      .sort({ createdAt: -1 })
-      .lean();
+    const Order = getOrderModel();
+    const activeOrders = Order
+      ? await Order.find({
+          assignedPartnerId: partner._id,
+          deliveryStage: { $in: ACTIVE_DELIVERY_STAGES },
+          status: { $nin: TERMINAL_ORDER_STATUSES },
+        })
+          .sort({ createdAt: -1 })
+          .lean()
+      : [];
 
-    const historyOrders = await Order.find({
-      $or: [
-        { assignedPartnerId: partner._id, deliveryStage: 'Delivered' },
-        { 'deliveryLogs.partnerId': String(partner._id) },
-      ],
-    })
-      .sort({ updatedAt: -1 })
-      .limit(50)
-      .lean();
+    const historyOrders = Order
+      ? await Order.find({
+          $or: [
+            { assignedPartnerId: partner._id, deliveryStage: 'Delivered' },
+            { 'deliveryLogs.partnerId': String(partner._id) },
+          ],
+        })
+          .sort({ updatedAt: -1 })
+          .limit(50)
+          .lean()
+      : [];
 
     const notices = await DeliveryNotice.find({ isActive: true })
       .sort({ createdAt: -1 })
@@ -311,7 +437,7 @@ router.get('/delivery-partners/:id/dashboard', async (req, res) => {
 
     return res.json({
       success: true,
-      partner,
+      partner: normalizePartnerResponse(partner),
       activeOrders,
       historyOrders,
       notices,
@@ -321,15 +447,19 @@ router.get('/delivery-partners/:id/dashboard', async (req, res) => {
   }
 });
 
-// Partner: Accept / Reject / ArrivedAtRestaurant / PickedUp / ReachedCustomer / Delivered
 router.patch('/delivery-partners/:id/orders/:orderId/stage', async (req, res) => {
   try {
+    const Order = getOrderModel();
+    if (!Order) {
+      return res.status(500).json({ success: false, message: 'Order model not loaded.' });
+    }
+
     const { id, orderId } = req.params;
     if (!isValidObjectId(id) || !isValidObjectId(orderId)) {
       return res.status(400).json({ success: false, message: 'Invalid partner or order ID.' });
     }
 
-    const { stage, note } = req.body || {};
+    const { stage, note, paymentCollectionMethod } = req.body || {};
     const validStages = [
       'Accepted',
       'Rejected',
@@ -343,10 +473,11 @@ router.patch('/delivery-partners/:id/orders/:orderId/stage', async (req, res) =>
       return res.status(400).json({ success: false, message: 'Invalid delivery stage.' });
     }
 
-    const partner = await DeliveryPartner.findById(id);
-    if (!partner) {
+    const rawPartner = await DeliveryPartner.findById(id).lean();
+    if (!rawPartner) {
       return res.status(404).json({ success: false, message: 'Partner not found.' });
     }
+    const partner = normalizePartnerResponse(rawPartner);
 
     const order = await Order.findById(orderId);
     if (!order) {
@@ -370,49 +501,99 @@ router.patch('/delivery-partners/:id/orders/:orderId/stage', async (req, res) =>
     };
 
     order.deliveryLogs = [...(order.deliveryLogs || []), logEntry];
+    order.statusHistory = [
+      ...(order.statusHistory || []),
+      {
+        status: ORDER_STATUS_MAP[stage] || order.status,
+        by: partner.name,
+        note: (note || STAGE_LABELS[stage] || stage).trim(),
+        at: new Date(),
+      },
+    ];
+
+    let partnerSet = { lastActiveAt: new Date() };
 
     if (stage === 'Rejected') {
       order.deliveryStage = 'Rejected';
       order.status = ORDER_STATUS_MAP.Rejected;
       order.assignedPartnerId = null;
       order.rider = { partnerId: '', name: '', phone: '', vehicleNumber: '' };
-      await order.save();
-
-      partner.currentOrderId = null;
-      partner.lastActiveAt = new Date();
-      await partner.save();
+      order.delivery = {
+        ...(order.delivery || {}),
+        partnerId: '',
+        partnerName: '',
+        partnerPhone: '',
+        vehicleNumber: '',
+      };
+      partnerSet.currentOrderId = null;
     } else {
       order.deliveryStage = stage;
       order.status = ORDER_STATUS_MAP[stage] || order.status;
 
-      if (stage === 'Delivered') {
-        if (order.paymentMethod === 'COD') {
-          order.paymentStatus = 'Paid (COD Collected)';
-        }
-        partner.currentOrderId = null;
-        partner.totalDeliveredCount = Number(partner.totalDeliveredCount || 0) + 1;
-        partner.totalEarnings =
-          Number(partner.totalEarnings || 0) + Number(order.riderPayout || 30);
+      if (stage === 'PickedUp') {
+        order.delivery = {
+          ...(order.delivery || {}),
+          pickedUpAt: order.delivery?.pickedUpAt || new Date(),
+          dispatchedAt: order.delivery?.dispatchedAt || new Date(),
+        };
       }
 
-      partner.lastActiveAt = new Date();
-      await order.save();
-      await partner.save();
+      if (stage === 'Delivered') {
+        order.delivery = {
+          ...(order.delivery || {}),
+          deliveredAt: order.delivery?.deliveredAt || new Date(),
+        };
+        const isCod = ['COD', 'CASH', 'CASH ON DELIVERY'].includes(
+          String(order.paymentMethod || '').trim().toUpperCase()
+        );
+        if (isCod) {
+          order.paymentStatus =
+            paymentCollectionMethod === 'UPI_QR'
+              ? 'Paid (UPI QR)'
+              : 'Paid (COD Collected)';
+        }
+        const nextCount = Number(partner.totalDeliveredCount || 0) + 1;
+        const nextEarnings = Number(partner.totalEarnings || 0) + Number(order.riderPayout || 30);
+        partnerSet = {
+          ...partnerSet,
+          currentOrderId: null,
+          totalDeliveredCount: nextCount,
+          totalDeliveries: nextCount,
+          totalEarnings: nextEarnings,
+        };
+      }
     }
 
+    await order.save();
+    const updatedPartner = await DeliveryPartner.findByIdAndUpdate(
+      partner._id,
+      { $set: partnerSet },
+      { new: true, strict: false }
+    ).lean();
+
     const io = req.app.get('io');
+    if (stage === 'Delivered') {
+      const deductRecipeStockOnce = getDeductRecipeHelper();
+      if (deductRecipeStockOnce) {
+        await deductRecipeStockOnce(order._id, io);
+      }
+    }
+
+    const freshOrder = await Order.findById(order._id).lean();
+    const normalizedPartner = normalizePartnerResponse(updatedPartner || partner);
     io?.emit('delivery:stage_updated', {
       orderId: String(order._id),
       orderNumber: order.orderNumber,
       stage,
       label: logEntry.label,
-      order,
-      partner,
+      order: freshOrder || order,
+      partner: normalizedPartner,
     });
-    io?.emit('orders:updated', order);
-    io?.emit('delivery:partners_updated', partner);
+    io?.emit('order:updated', freshOrder || order);
+    io?.emit('orders:updated', freshOrder || order);
+    io?.emit('delivery:partners_updated', normalizedPartner);
 
-    return res.json({ success: true, order, partner });
+    return res.json({ success: true, order: freshOrder || order, partner: normalizedPartner });
   } catch (err) {
     return res.status(400).json({ success: false, message: err.message });
   }
