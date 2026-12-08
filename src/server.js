@@ -6,6 +6,9 @@ const cors = require('cors');
 const mongoose = require('mongoose');
 const { Server } = require('socket.io');
 
+// const createOrderRoutes = require('./routes/orderRoutes');
+// const { startAutoCancelJob } = createOrderRoutes;
+const storeSettingsRoutes = require('./routes/storeSettingsRoutes');
 const createRouter = require('./routes/apiRoutes');
 const createSupportRouter = require('./routes/supportRoutes');
 const bannerStoryRoutes = require('./routes/bannerStoryRoutes');
@@ -34,7 +37,6 @@ const isOriginAllowed = (origin) => {
   try {
     const { hostname, protocol } = new URL(cleanedOrigin);
 
-    // Allow both http and https on localhost / 127.0.0.1 for local development
     if (
       (hostname === 'localhost' || hostname === '127.0.0.1') &&
       (protocol === 'http:' || protocol === 'https:')
@@ -42,7 +44,6 @@ const isOriginAllowed = (origin) => {
       return true;
     }
 
-    // Allow Vercel production & preview deployments
     if (
       protocol === 'https:' &&
       hostname.endsWith('.vercel.app') &&
@@ -95,7 +96,6 @@ const io = new Server(server, {
   transports: ['websocket', 'polling'],
 });
 
-// Routes aur controllers mein io access karne ke liye
 app.set('io', io);
 
 io.on('connection', (socket) => {
@@ -107,23 +107,37 @@ io.on('connection', (socket) => {
     time: new Date().toISOString(),
   });
 
-  // Admin room join
-  socket.on('support:join_admin', () => {
-    socket.join('admin_support_room');
-    console.log(`Socket ${socket.id} joined admin_support_room`);
-  });
-
-  // Customer / specific ticket room join
-  socket.on('support:join_ticket', (payload = {}) => {
-    const ticketId = typeof payload === 'string' ? payload : payload.ticketId;
-    if (ticketId) {
-      const roomName = `ticket_${String(ticketId)}`;
-      socket.join(roomName);
-      console.log(`Socket ${socket.id} joined ${roomName}`);
+  socket.on('order:join_customer', (payload = {}) => {
+    const cleanPhone = String(payload?.phone || payload || '')
+      .replace(/\D/g, '')
+      .slice(-10);
+    if (cleanPhone.length === 10) {
+      socket.join(`customer_${cleanPhone}`);
     }
   });
 
-  // Room leave (optional cleanup)
+  socket.on('order:join', (payload = {}) => {
+    const orderId = String(payload?.orderId || payload || '').trim();
+    if (orderId) {
+      socket.join(`order_${orderId}`);
+    }
+  });
+
+  socket.on('orders:join_admin', () => {
+    socket.join('admin_orders_room');
+  });
+
+  socket.on('support:join_admin', () => {
+    socket.join('admin_support_room');
+  });
+
+  socket.on('support:join_ticket', (payload = {}) => {
+    const ticketId = typeof payload === 'string' ? payload : payload.ticketId;
+    if (ticketId) {
+      socket.join(`ticket_${String(ticketId)}`);
+    }
+  });
+
   socket.on('support:leave_ticket', (payload = {}) => {
     const ticketId = typeof payload === 'string' ? payload : payload.ticketId;
     if (ticketId) {
@@ -145,20 +159,21 @@ app.get('/api/health', (req, res) => {
   });
 });
 
+// Mount dedicated routers before general apiRouter
+// app.use('/api', createOrderRoutes(io));
+app.use('/api', storeSettingsRoutes);
 app.use('/api', createRouter(io));
 app.use('/api', bannerStoryRoutes);
 app.use('/api/support', createSupportRouter(io));
 app.use('/api', deliveryPartnerRoutes);
 
-// Unknown API routes ke liye clean JSON response
 app.use('/api', (req, res) => {
   res.status(404).json({ ok: false, error: 'API route not found' });
 });
 
-// Global error handler
 app.use((err, req, res, next) => {
   console.error('Server error:', err.message);
-  res.status(err.status || 500).json({
+  res.status(err.status || err.statusCode || 500).json({
     ok: false,
     error: err.message || 'Internal Server Error',
   });
@@ -168,6 +183,9 @@ mongoose
   .connect(MONGODB_URI)
   .then(() => {
     console.log('MongoDB connected successfully');
+    if (typeof startAutoCancelJob === 'function') {
+      startAutoCancelJob(io, 30000);
+    }
     server.listen(PORT, '0.0.0.0', () => {
       console.log(`Cloud Kitchen Backend running on port ${PORT}`);
     });

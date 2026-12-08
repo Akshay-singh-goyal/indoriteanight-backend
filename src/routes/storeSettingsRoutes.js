@@ -1,0 +1,175 @@
+const express = require('express');
+const models = require('../models/storeSettings');
+
+// Supports both direct export (module.exports = Model) and named export ({ StoreSettings })
+const StoreSettings =
+  models?.StoreSettings ||
+  models?.KitchenSettings ||
+  (typeof models?.findOne === 'function' ? models : null);
+
+const router = express.Router();
+
+async function getOrCreateSettings() {
+  if (!StoreSettings) {
+    throw new Error('StoreSettings / KitchenSettings model not found.');
+  }
+
+  let doc = await StoreSettings.findOne({ singletonKey: 'MAIN_KITCHEN' });
+  if (!doc) {
+    doc = await StoreSettings.findOne();
+  }
+  if (!doc) {
+    try {
+      doc = await StoreSettings.create({ singletonKey: 'MAIN_KITCHEN' });
+    } catch (err) {
+      // Handle rare concurrent creation race condition
+      if (err?.code === 11000) {
+        doc = await StoreSettings.findOne({ singletonKey: 'MAIN_KITCHEN' });
+      } else {
+        throw err;
+      }
+    }
+  }
+  return doc;
+}
+
+function serializeSettings(doc) {
+  const plain = doc.toObject ? doc.toObject() : { ...doc };
+  const resolvedName = plain.storeName || plain.businessName || 'Indori Tea Night';
+  const resolvedOpen =
+    plain.isKitchenOpen !== undefined
+      ? Boolean(plain.isKitchenOpen)
+      : plain.isOpen !== undefined
+      ? Boolean(plain.isOpen)
+      : true;
+
+  return {
+    ...plain,
+    storeName: resolvedName,
+    businessName: plain.businessName || resolvedName,
+    openingTime: plain.openingTime || '22:30',
+    closingTime: plain.closingTime || '03:30',
+    defaultEtaMins: Number(plain.defaultEtaMins) || 30,
+    isKitchenOpen: resolvedOpen,
+    isOpen: resolvedOpen,
+  };
+}
+
+router.get('/store/settings', async (req, res) => {
+  try {
+    const doc = await getOrCreateSettings();
+    return res.json({
+      success: true,
+      settings: serializeSettings(doc),
+    });
+  } catch (err) {
+    console.error('GET /store/settings error:', err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+async function updateStoreSettingsHandler(req, res) {
+  try {
+    const doc = await getOrCreateSettings();
+    const {
+      storeName,
+      businessName,
+      city,
+      address,
+      phone,
+      operatingHoursText,
+      openingTime,
+      closingTime,
+      defaultEtaMins,
+      isKitchenOpen,
+      isOpen,
+      temporaryPause,
+      closedMessage,
+      freeDeliveryThreshold,
+      deliveryFee,
+      taxPercentage,
+      nightOps,
+    } = req.body || {};
+
+    const nextName = storeName !== undefined ? storeName : businessName;
+    if (nextName !== undefined && String(nextName).trim()) {
+      const cleanedName = String(nextName).trim();
+      doc.storeName = cleanedName;
+      doc.businessName = cleanedName;
+    }
+
+    if (city !== undefined) doc.city = String(city).trim();
+    if (address !== undefined) doc.address = String(address).trim();
+    if (phone !== undefined) doc.phone = String(phone).trim();
+    if (operatingHoursText !== undefined) {
+      doc.operatingHoursText = String(operatingHoursText).trim();
+    }
+
+    if (openingTime !== undefined && String(openingTime).trim()) {
+      doc.openingTime = String(openingTime).trim();
+    }
+
+    if (closingTime !== undefined && String(closingTime).trim()) {
+      doc.closingTime = String(closingTime).trim();
+    }
+
+    if (defaultEtaMins !== undefined && !Number.isNaN(Number(defaultEtaMins))) {
+      doc.defaultEtaMins = Math.min(180, Math.max(5, Number(defaultEtaMins)));
+    }
+
+    const nextOpen = isKitchenOpen !== undefined ? isKitchenOpen : isOpen;
+    if (nextOpen !== undefined) {
+      const flag = Boolean(nextOpen);
+      doc.isKitchenOpen = flag;
+      doc.isOpen = flag;
+    }
+
+    if (temporaryPause !== undefined) {
+      doc.temporaryPause = Boolean(temporaryPause);
+    }
+
+    if (closedMessage !== undefined) {
+      doc.closedMessage = String(closedMessage).trim();
+    }
+
+    if (freeDeliveryThreshold !== undefined && !Number.isNaN(Number(freeDeliveryThreshold))) {
+      doc.freeDeliveryThreshold = Math.max(0, Number(freeDeliveryThreshold));
+    }
+
+    if (deliveryFee !== undefined && !Number.isNaN(Number(deliveryFee))) {
+      doc.deliveryFee = Math.max(0, Number(deliveryFee));
+    }
+
+    if (taxPercentage !== undefined && !Number.isNaN(Number(taxPercentage))) {
+      doc.taxPercentage = Math.min(100, Math.max(0, Number(taxPercentage)));
+    }
+
+    if (nightOps && typeof nightOps === 'object') {
+      doc.nightOps = {
+        ...(doc.nightOps?.toObject ? doc.nightOps.toObject() : doc.nightOps || {}),
+        ...nightOps,
+      };
+    }
+
+    await doc.save();
+
+    const settingsPayload = serializeSettings(doc);
+    const io = req.app.get('io');
+    io?.emit('store:settings_updated', settingsPayload);
+    io?.emit('store:updated', settingsPayload);
+
+    return res.json({
+      success: true,
+      settings: settingsPayload,
+    });
+  } catch (err) {
+    console.error('UPDATE /store/settings error:', err);
+    return res.status(400).json({ success: false, message: err.message });
+  }
+}
+
+// Support both PATCH and PUT
+router.patch('/store/settings', updateStoreSettingsHandler);
+router.put('/store/settings', updateStoreSettingsHandler);
+
+module.exports = router;

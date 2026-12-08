@@ -6,15 +6,24 @@ const getModel = (name, schema) => mongoose.models[name] || mongoose.model(name,
 
 const UserSchema = new Schema(
   {
-    name: { type: String, required: true },
-    email: { type: String, unique: true, sparse: true, lowercase: true },
+    name: { type: String, required: true, trim: true },
+    email: { type: String, unique: true, sparse: true, lowercase: true, trim: true },
     passwordHash: { type: String },
     pin: { type: String },
     role: {
       type: String,
-      enum: ['Super Admin', 'Owner', 'Manager', 'Kitchen Manager', 'Chef', 'Delivery Staff', 'Accountant'],
+      enum: [
+        'Super Admin',
+        'Owner',
+        'Manager',
+        'Kitchen Manager',
+        'Chef',
+        'Delivery Staff',
+        'Accountant',
+      ],
       default: 'Owner',
     },
+    permissions: { type: [String], default: [] },
     isActive: { type: Boolean, default: true },
   },
   { timestamps: true }
@@ -22,15 +31,15 @@ const UserSchema = new Schema(
 
 const RoleSchema = new Schema(
   {
-    name: { type: String, required: true, unique: true },
-    permissions: [{ type: String }],
+    name: { type: String, required: true, unique: true, trim: true },
+    permissions: { type: [String], default: [] },
   },
   { timestamps: true }
 );
 
 const CategorySchema = new Schema(
   {
-    name: { type: String, required: true, unique: true },
+    name: { type: String, required: true, unique: true, trim: true },
     description: { type: String, default: '' },
     isActive: { type: Boolean, default: true },
   },
@@ -39,10 +48,10 @@ const CategorySchema = new Schema(
 
 const ProductSchema = new Schema(
   {
-    name: { type: String, required: true },
+    name: { type: String, required: true, trim: true },
     image: { type: String, default: '' },
     description: { type: String, default: '' },
-    category: { type: String, required: true },
+    category: { type: String, required: true, trim: true },
     subcategory: { type: String, default: '' },
     isVeg: { type: Boolean, default: true },
     price: { type: Number, required: true, min: 0 },
@@ -66,7 +75,7 @@ const ProductSchema = new Schema(
 
 const IngredientSchema = new Schema(
   {
-    name: { type: String, required: true },
+    name: { type: String, required: true, trim: true },
     category: { type: String, default: 'Raw Materials' },
     unit: { type: String, default: 'g' },
     currentStock: { type: Number, default: 0, min: 0 },
@@ -81,8 +90,12 @@ const IngredientSchema = new Schema(
 const InventoryRecordSchema = new Schema(
   {
     ingredientId: { type: Schema.Types.ObjectId, ref: 'Ingredient' },
-    ingredientName: { type: String },
-    type: { type: String, enum: ['Purchase', 'Consumption', 'Wastage', 'Adjustment'], required: true },
+    ingredientName: { type: String, default: '' },
+    type: {
+      type: String,
+      enum: ['Purchase', 'Consumption', 'Wastage', 'Adjustment'],
+      required: true,
+    },
     quantity: { type: Number, required: true },
     referenceId: { type: String, default: '' },
     note: { type: String, default: '' },
@@ -107,7 +120,7 @@ const RecipeSchema = new Schema(
 
 const SupplierSchema = new Schema(
   {
-    name: { type: String, required: true },
+    name: { type: String, required: true, trim: true },
     contactPerson: { type: String, default: '' },
     phone: { type: String, default: '' },
     category: { type: String, default: 'Raw Materials' },
@@ -131,8 +144,8 @@ const PurchaseSchema = new Schema(
 
 const CustomerSchema = new Schema(
   {
-    name: { type: String, required: true },
-    phone: { type: String, required: true, index: true },
+    name: { type: String, required: true, trim: true },
+    phone: { type: String, required: true, trim: true, index: true },
     email: { type: String, default: '' },
     area: { type: String, default: '' },
     address: { type: String, default: '' },
@@ -145,20 +158,53 @@ const CustomerSchema = new Schema(
   { timestamps: true }
 );
 
-const OrderItemSchema = new Schema({
-  productId: { type: String, default: '' },
-  name: { type: String, required: true },
-  qty: { type: Number, required: true, min: 1 },
-  price: { type: Number, required: true, min: 0 },
-  foodCost: { type: Number, default: 0 },
-  variant: { type: String, default: '' },
-  addOns: [{ name: String, price: Number }],
-  note: { type: String, default: '' },
-});
+const DeliveryPartnerSchema = new Schema(
+  {
+    name: { type: String, required: true, trim: true },
+    phone: { type: String, required: true, trim: true, index: true },
+    vehicleNumber: { type: String, default: '' },
+    vehicleType: { type: String, default: 'Bike' },
+    status: {
+      type: String,
+      enum: ['Available', 'Busy', 'Offline'],
+      default: 'Available',
+    },
+    isActive: { type: Boolean, default: true },
+    currentOrderId: { type: Schema.Types.ObjectId, ref: 'Order', default: null },
+    totalDeliveries: { type: Number, default: 0 },
+    totalEarnings: { type: Number, default: 0 },
+  },
+  { timestamps: true }
+);
+
+const OrderItemSchema = new Schema(
+  {
+    productId: { type: String, default: '' },
+    name: { type: String, required: true, trim: true },
+    qty: { type: Number, required: true, min: 1 },
+    price: { type: Number, required: true, min: 0 },
+    foodCost: { type: Number, default: 0 },
+    variant: { type: String, default: '' },
+    addOns: [{ name: String, price: Number }],
+    note: { type: String, default: '' },
+    notes: { type: String, default: '' },
+  },
+  { _id: false }
+);
+
+const StatusHistorySchema = new Schema(
+  {
+    status: { type: String, required: true },
+    by: { type: String, default: 'System' },
+    note: { type: String, default: '' },
+    at: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
 
 const OrderSchema = new Schema(
   {
-    orderNumber: { type: String, required: true, unique: true },
+    orderNumber: { type: String, required: true, unique: true, index: true },
     source: {
       type: String,
       enum: ['Own Website', 'Zomato', 'Swiggy', 'Manual/POS Orders'],
@@ -168,6 +214,8 @@ const OrderSchema = new Schema(
       type: String,
       enum: [
         'New',
+        'Placed',
+        'Scheduled',
         'Accepted',
         'Rejected',
         'Confirmed',
@@ -182,30 +230,50 @@ const OrderSchema = new Schema(
         'Cancelled',
         'Refunded',
       ],
-      default: 'New',
+      default: 'Placed',
+      index: true,
     },
     priority: { type: String, enum: ['Normal', 'High'], default: 'Normal' },
+    customerPhone: { type: String, required: true, trim: true, index: true },
     customerSnapshot: {
-      name: String,
-      phone: String,
-      address: String,
-      area: String,
+      name: { type: String, required: true, trim: true },
+      phone: { type: String, required: true, trim: true },
+      address: { type: String, required: true, trim: true },
+      area: { type: String, default: 'Indore', trim: true },
     },
-    items: [OrderItemSchema],
+    items: { type: [OrderItemSchema], default: [] },
     subtotal: { type: Number, default: 0 },
+    discount: { type: Number, default: 0 },
     discountAmount: { type: Number, default: 0 },
     couponCode: { type: String, default: '' },
     deliveryFee: { type: Number, default: 0 },
     taxAmount: { type: Number, default: 0 },
-    totalAmount: { type: Number, required: true },
+    tipAmount: { type: Number, default: 0, min: 0 },
+    totalAmount: { type: Number, required: true, min: 0 },
+
+    // Scheduling & Auto-cancel fields
+    isScheduled: { type: Boolean, default: false, index: true },
+    scheduledFor: { type: Date, default: null, index: true },
+    autoCancelIfNotAccepted: { type: Boolean, default: true },
+    autoCancelAfterMins: { type: Number, default: 10 },
+    autoCancelAt: { type: Date, default: null, index: true },
+    autoCancelled: { type: Boolean, default: false, index: true },
+    autoCancelReason: { type: String, default: '' },
+
+    // ETA & Prep fields
     estimatedPrepMins: { type: Number, default: 18 },
+    etaMins: { type: Number, default: 30 },
+    estimatedDeliveryAt: { type: Date, default: null },
+
     cookingInstructions: { type: String, default: '' },
     cancellationReason: { type: String, default: '' },
-    paymentMethod: { type: String, default: 'UPI' },
+    paymentMethod: { type: String, default: 'COD' },
     paymentStatus: { type: String, default: 'Pending' },
+    paymentMeta: { type: Schema.Types.Mixed, default: {} },
     refundStatus: { type: String, default: 'None' },
     refundAmount: { type: Number, default: 0 },
     stockDeducted: { type: Boolean, default: false },
+
     assignedPartnerId: {
       type: Schema.Types.ObjectId,
       ref: 'DeliveryPartner',
@@ -234,31 +302,18 @@ const OrderSchema = new Schema(
       index: true,
     },
     riderPayout: { type: Number, default: 30 },
-    deliveryLogs: [
-      {
-        stage: { type: String, required: true },
-        label: { type: String, default: '' },
-        partnerId: { type: String, default: '' },
-        partnerName: { type: String, default: '' },
-        note: { type: String, default: '' },
-        timestamp: { type: Date, default: Date.now },
-      },
-    ],
+    deliveryLogs: { type: [Schema.Types.Mixed], default: [] },
     delivery: {
       mode: { type: String, default: 'Self Delivery' },
+      partnerId: { type: String, default: '' },
       partnerName: { type: String, default: '' },
       partnerPhone: { type: String, default: '' },
-      pickedUpAt: Date,
-      deliveredAt: Date,
+      vehicleNumber: { type: String, default: '' },
+      dispatchedAt: { type: Date, default: null },
+      pickedUpAt: { type: Date, default: null },
+      deliveredAt: { type: Date, default: null },
     },
-    statusHistory: [
-      {
-        status: String,
-        by: String,
-        note: String,
-        at: { type: Date, default: Date.now },
-      },
-    ],
+    statusHistory: { type: [StatusHistorySchema], default: [] },
   },
   { timestamps: true }
 );
@@ -277,10 +332,11 @@ const ExpenseSchema = new Schema(
 const PaymentSchema = new Schema(
   {
     orderId: { type: Schema.Types.ObjectId, ref: 'Order' },
-    orderNumber: String,
-    method: String,
-    amount: Number,
-    status: String,
+    orderNumber: { type: String, default: '' },
+    method: { type: String, default: 'UPI' },
+    amount: { type: Number, default: 0 },
+    status: { type: String, default: 'Pending' },
+    referenceId: { type: String, default: '' },
   },
   { timestamps: true }
 );
@@ -288,9 +344,9 @@ const PaymentSchema = new Schema(
 const RefundSchema = new Schema(
   {
     orderId: { type: Schema.Types.ObjectId, ref: 'Order' },
-    orderNumber: String,
-    amount: Number,
-    reason: String,
+    orderNumber: { type: String, default: '' },
+    amount: { type: Number, default: 0 },
+    reason: { type: String, default: '' },
     status: { type: String, default: 'Processed' },
   },
   { timestamps: true }
@@ -298,7 +354,7 @@ const RefundSchema = new Schema(
 
 const EmployeeSchema = new Schema(
   {
-    name: { type: String, required: true },
+    name: { type: String, required: true, trim: true },
     email: { type: String, default: '' },
     phone: { type: String, default: '' },
     role: { type: String, default: 'Chef' },
@@ -312,7 +368,7 @@ const EmployeeSchema = new Schema(
 const AttendanceSchema = new Schema(
   {
     employeeId: { type: Schema.Types.ObjectId, ref: 'Employee' },
-    employeeName: String,
+    employeeName: { type: String, default: '' },
     date: { type: String, required: true },
     status: { type: String, default: 'Present' },
   },
@@ -321,14 +377,21 @@ const AttendanceSchema = new Schema(
 
 const CouponSchema = new Schema(
   {
-    code: { type: String, required: true, unique: true, uppercase: true },
-    discountType: { type: String, enum: ['PERCENTAGE', 'FLAT', 'BOGO', 'COMBO'], default: 'PERCENTAGE' },
+    code: { type: String, required: true, unique: true, uppercase: true, trim: true },
+    discountType: {
+      type: String,
+      enum: ['PERCENTAGE', 'FLAT', 'BOGO', 'COMBO'],
+      default: 'PERCENTAGE',
+    },
     discountValue: { type: Number, required: true },
     minOrderValue: { type: Number, default: 0 },
     maxDiscount: { type: Number, default: 500 },
     firstOrderOnly: { type: Boolean, default: false },
     usageLimit: { type: Number, default: 1000 },
     usedCount: { type: Number, default: 0 },
+    termsAndConditions: { type: String, default: '' },
+    oneTimePerUser: { type: Boolean, default: true },
+    usedByPhones: { type: [String], default: [] },
     expiryDate: Date,
     isActive: { type: Boolean, default: true },
   },
@@ -348,10 +411,10 @@ const NotificationSchema = new Schema(
 
 const ActivityLogSchema = new Schema(
   {
-    actor: String,
-    role: String,
-    action: String,
-    details: String,
+    actor: { type: String, default: '' },
+    role: { type: String, default: '' },
+    action: { type: String, default: '' },
+    details: { type: String, default: '' },
   },
   { timestamps: true }
 );
@@ -371,17 +434,32 @@ const IntegrationConfigSchema = new Schema(
 const KitchenSettingsSchema = new Schema(
   {
     singletonKey: { type: String, default: 'MAIN_KITCHEN', unique: true },
-    businessName: { type: String, default: 'Cloud Kitchen Operations' },
+    businessName: { type: String, default: 'Indori Tea Night' },
+    storeName: { type: String, default: 'Indori Tea Night' },
     city: { type: String, default: 'Indore' },
     address: { type: String, default: 'Plot 14, Food Hub Zone, Indore' },
     phone: { type: String, default: '+91 98260 00000' },
+    supportWhatsApp: { type: String, default: '' },
+    upiId: { type: String, default: '' },
+    instagramUrl: { type: String, default: '' },
+    whatsappUrl: { type: String, default: '' },
+    websiteUrl: { type: String, default: '' },
     fssaiNumber: { type: String, default: '21426000001234' },
     gstNumber: { type: String, default: '23AABCC1234D1Z5' },
     bankDetails: { type: String, default: 'HDFC A/C •••• 4821 • UPI: kitchen@hdfcbank' },
     invoicePrefix: { type: String, default: 'INV-CK' },
-    operatingHoursText: { type: String, default: '10:30 AM – 11:30 PM' },
+    openingTime: { type: String, default: '22:30' },
+    closingTime: { type: String, default: '03:30' },
+    scheduleLeadMins: { type: Number, default: 30, min: 5, max: 180 },
+    defaultEtaMins: { type: Number, default: 30, min: 5, max: 180 },
+    operatingHoursText: { type: String, default: '10:30 PM – 03:30 AM' },
+    isKitchenOpen: { type: Boolean, default: true },
     isOpen: { type: Boolean, default: true },
     temporaryPause: { type: Boolean, default: false },
+    closedMessage: {
+      type: String,
+      default: 'Kitchen is currently closed. You can schedule an order for opening hours.',
+    },
     freeDeliveryThreshold: { type: Number, default: 199 },
     deliveryFee: { type: Number, default: 35 },
     taxPercentage: { type: Number, default: 5 },
@@ -389,8 +467,8 @@ const KitchenSettingsSchema = new Schema(
     nightOps: {
       enabled: { type: Boolean, default: true },
       autoCloseEnabled: { type: Boolean, default: false },
-      startTime: { type: String, default: '20:00' },
-      endTime: { type: String, default: '05:00' },
+      startTime: { type: String, default: '22:30' },
+      endTime: { type: String, default: '03:30' },
       rushHourBufferMins: { type: Number, default: 10 },
       staffNotes: { type: String, default: 'Night Kitchen Lead + 2 Line Chefs + 2 Riders' },
     },
@@ -398,26 +476,51 @@ const KitchenSettingsSchema = new Schema(
   { timestamps: true }
 );
 
+const UserModel = getModel('User', UserSchema);
+const RoleModel = getModel('Role', RoleSchema);
+const CategoryModel = getModel('Category', CategorySchema);
+const ProductModel = getModel('Product', ProductSchema);
+const IngredientModel = getModel('Ingredient', IngredientSchema);
+const InventoryRecordModel = getModel('InventoryRecord', InventoryRecordSchema);
+const RecipeModel = getModel('Recipe', RecipeSchema);
+const SupplierModel = getModel('Supplier', SupplierSchema);
+const PurchaseModel = getModel('Purchase', PurchaseSchema);
+const CustomerModel = getModel('Customer', CustomerSchema);
+const DeliveryPartnerModel = getModel('DeliveryPartner', DeliveryPartnerSchema);
+const OrderModel = getModel('Order', OrderSchema);
+const ExpenseModel = getModel('Expense', ExpenseSchema);
+const PaymentModel = getModel('Payment', PaymentSchema);
+const RefundModel = getModel('Refund', RefundSchema);
+const EmployeeModel = getModel('Employee', EmployeeSchema);
+const AttendanceModel = getModel('Attendance', AttendanceSchema);
+const CouponModel = getModel('Coupon', CouponSchema);
+const NotificationModel = getModel('Notification', NotificationSchema);
+const ActivityLogModel = getModel('ActivityLog', ActivityLogSchema);
+const IntegrationConfigModel = getModel('IntegrationConfig', IntegrationConfigSchema);
+const KitchenSettingsModel = getModel('KitchenSettings', KitchenSettingsSchema);
+
 module.exports = {
-  User: getModel('User', UserSchema),
-  Role: getModel('Role', RoleSchema),
-  Category: getModel('Category', CategorySchema),
-  Product: getModel('Product', ProductSchema),
-  Ingredient: getModel('Ingredient', IngredientSchema),
-  InventoryRecord: getModel('InventoryRecord', InventoryRecordSchema),
-  Recipe: getModel('Recipe', RecipeSchema),
-  Supplier: getModel('Supplier', SupplierSchema),
-  Purchase: getModel('Purchase', PurchaseSchema),
-  Customer: getModel('Customer', CustomerSchema),
-  Order: getModel('Order', OrderSchema),
-  Expense: getModel('Expense', ExpenseSchema),
-  Payment: getModel('Payment', PaymentSchema),
-  Refund: getModel('Refund', RefundSchema),
-  Employee: getModel('Employee', EmployeeSchema),
-  Attendance: getModel('Attendance', AttendanceSchema),
-  Coupon: getModel('Coupon', CouponSchema),
-  Notification: getModel('Notification', NotificationSchema),
-  ActivityLog: getModel('ActivityLog', ActivityLogSchema),
-  IntegrationConfig: getModel('IntegrationConfig', IntegrationConfigSchema),
-  KitchenSettings: getModel('KitchenSettings', KitchenSettingsSchema),
+  User: UserModel,
+  Role: RoleModel,
+  Category: CategoryModel,
+  Product: ProductModel,
+  Ingredient: IngredientModel,
+  InventoryRecord: InventoryRecordModel,
+  Recipe: RecipeModel,
+  Supplier: SupplierModel,
+  Purchase: PurchaseModel,
+  Customer: CustomerModel,
+  DeliveryPartner: DeliveryPartnerModel,
+  Order: OrderModel,
+  Expense: ExpenseModel,
+  Payment: PaymentModel,
+  Refund: RefundModel,
+  Employee: EmployeeModel,
+  Attendance: AttendanceModel,
+  Coupon: CouponModel,
+  Notification: NotificationModel,
+  ActivityLog: ActivityLogModel,
+  IntegrationConfig: IntegrationConfigModel,
+  KitchenSettings: KitchenSettingsModel,
+  StoreSettings: KitchenSettingsModel,
 };

@@ -33,23 +33,6 @@ const {
 } = require('../utils/businessLogic');
 const { isSuperAdmin, isRoleManager, normalizeRole } = require('../middleware/rbac');
 
-function createRouter(io) {
-  const router = express.Router();
-function normalizeIndianPhone(phone = '') {
-  const digits = String(phone).replace(/\D/g, '');
-  if (!digits) return '';
-  if (digits.length === 10) return `91${digits}`;
-  return digits;
-}
-
-async function sendWhatsAppMessage({ toPhone, message }) {
-  const recipient = normalizeIndianPhone(toPhone);
-  if (!recipient || !message) return { sent: false, whatsappUrl: '' };
-
-  const whatsappUrl = `https://wa.me/${recipient}?text=${encodeURIComponent(message)}`;
-  const token = process.env.WHATSAPP_ACCESS_TOKEN;
-  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
-// Allowed roles from UserSchema
 const ALLOWED_ROLES = [
   'Super Admin',
   'Owner',
@@ -60,62 +43,99 @@ const ALLOWED_ROLES = [
   'Accountant',
 ];
 
-router.patch('/:id/role', requireAuth, async (req, res) => {
-  try {
-    // 1. Sirf Super Admin / Super-Admin / Owner ko allow karein
-    if (!isRoleManager(req.user)) {
-      return res.status(403).json({
-        message: 'Forbidden: Only Super Admin or Owner can assign roles.',
-      });
-    }
+function normalizeIndianPhone(phone = '') {
+  const digits = String(phone).replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.length === 10) return `91${digits}`;
+  return digits;
+}
 
-    const { role: newRole, permissions } = req.body;
+function normalizeTenDigitPhone(phone = '') {
+  return String(phone).replace(/\D/g, '').slice(-10);
+}
 
-    if (!newRole || !ALLOWED_ROLES.includes(newRole)) {
-      return res.status(400).json({
-        message: `Invalid role. Allowed roles: ${ALLOWED_ROLES.join(', ')}`,
-      });
-    }
+function escapeRegex(value = '') {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
-    const targetUser = await User.findById(req.params.id);
-    if (!targetUser) {
-      return res.status(404).json({ message: 'User not found' });
-    }
+async function generateUniqueOrderNumber() {
+  const lastOrder = await Order.findOne({ orderNumber: /^CK-\d+$/ })
+    .sort({ createdAt: -1 })
+    .select('orderNumber')
+    .lean();
+  const lastNum = lastOrder ? Number(String(lastOrder.orderNumber).replace('CK-', '')) : 1000;
+  let nextNum = Number.isFinite(lastNum) && lastNum >= 1000 ? lastNum + 1 : 1001;
 
-    const actorIsSuper = isSuperAdmin(req.user);
-    const targetIsSuper = normalizeRole(targetUser.role) === 'super admin';
-    const assigningSuper = normalizeRole(newRole) === 'super admin';
-
-    // 2. Privilege Escalation Guard:
-    // - Sirf Super Admin hi kisi ko 'Super Admin' / 'Super-Admin' bana sakta hai
-    // - Koi non-Super-Admin kisi Super Admin ka role/permissions nahi badal sakta
-    if ((assigningSuper || targetIsSuper) && !actorIsSuper) {
-      return res.status(403).json({
-        message: 'Forbidden: Only Super Admin can assign or modify Super Admin privileges.',
-      });
-    }
-
-    targetUser.role = newRole;
-    if (Array.isArray(permissions)) {
-      targetUser.permissions = permissions;
-    }
-
-    await targetUser.save();
-
-    return res.json({
-      message: 'Role updated successfully',
-      user: {
-        id: targetUser._id,
-        name: targetUser.name,
-        email: targetUser.email,
-        role: targetUser.role,
-        permissions: targetUser.permissions || [],
-      },
-    });
-  } catch (err) {
-    return res.status(500).json({ message: err.message });
+  while (await Order.exists({ orderNumber: `CK-${nextNum}` })) {
+    nextNum += 1;
   }
-});
+  return `CK-${nextNum}`;
+}
+
+function emitScopedOrderUpdate(io, order, eventName = 'order:updated') {
+  if (!io || !order) return;
+  io.emit(eventName, order);
+  if (eventName !== 'order:updated') {
+    io.emit('order:updated', order);
+  }
+  io.emit('orders:updated', order);
+}
+
+async function runAutoCancelSweep(io) {
+  try {
+    const now = new Date();
+    const candidates = await Order.find({
+      autoCancelIfNotAccepted: true,
+      autoCancelled: false,
+      status: { $in: ['New', 'Placed', 'Pending', 'Scheduled'] },
+      autoCancelAt: { $ne: null, $lte: now },
+      $or: [
+        { isScheduled: false },
+        { isScheduled: true, scheduledFor: { $lte: now } },
+      ],
+    });
+
+    for (const order of candidates) {
+      order.status = 'Cancelled';
+      order.autoCancelled = true;
+      order.autoCancelReason = 'Order not accepted by kitchen within SLA window';
+      order.cancellationReason = order.cancellationReason || order.autoCancelReason;
+      order.statusHistory = Array.isArray(order.statusHistory) ? order.statusHistory : [];
+      order.statusHistory.push({
+        status: 'Cancelled',
+        by: 'System Auto-Cancel',
+        note: order.autoCancelReason,
+        at: now,
+      });
+      await order.save();
+
+      const freshOrder = await Order.findById(order._id).lean();
+      emitScopedOrderUpdate(io, freshOrder || order, 'order:updated');
+      await pushNotification(io, {
+        type: 'order',
+        severity: 'warning',
+        title: `Auto-Cancelled: ${order.orderNumber}`,
+        message: order.autoCancelReason,
+      });
+    }
+  } catch (err) {
+    console.error('Auto-cancel sweep error:', err.message);
+  }
+}
+
+function startAutoCancelJob(io, intervalMs = 30000) {
+  runAutoCancelSweep(io);
+  return setInterval(() => runAutoCancelSweep(io), intervalMs);
+}
+
+async function sendWhatsAppMessage({ toPhone, message }) {
+  const recipient = normalizeIndianPhone(toPhone);
+  if (!recipient || !message) return { sent: false, whatsappUrl: '' };
+
+  const whatsappUrl = `https://wa.me/${recipient}?text=${encodeURIComponent(message)}`;
+  const token = process.env.WHATSAPP_ACCESS_TOKEN;
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+
   if (token && phoneNumberId) {
     try {
       const resp = await fetch(`https://graph.facebook.com/v20.0/${phoneNumberId}/messages`, {
@@ -148,7 +168,7 @@ function formatOrderPlacedWhatsApp(order) {
   return [
     `🍽️ *Order Placed!*`,
     `Order ID: *${order.orderNumber}*`,
-    `Status: *${order.status}* (Waiting for kitchen accept you order)`,
+    `Status: *${order.status}* (Waiting for kitchen to accept your order)`,
     ``,
     `*Items:*`,
     itemsLines,
@@ -157,6 +177,7 @@ function formatOrderPlacedWhatsApp(order) {
     order.discountAmount > 0 ? `Discount: -₹${order.discountAmount}` : '',
     `Delivery Fee: ${order.deliveryFee === 0 ? 'FREE' : `₹${order.deliveryFee}`}`,
     `Tax: ₹${order.taxAmount}`,
+    order.tipAmount > 0 ? `Rider Tip: ₹${order.tipAmount}` : '',
     `Total Amount: *₹${order.totalAmount}* (${order.paymentMethod})`,
     `Address: ${order.customerSnapshot?.address || ''}`,
   ]
@@ -171,13 +192,18 @@ function formatRiderAssignedWhatsApp(order) {
     `Order ID: *${order.orderNumber}*`,
     `Partner Name: *${d.partnerName || 'Assigned Partner'}*`,
     d.partnerPhone ? `Partner Phone: *${d.partnerPhone}*` : '',
+    d.vehicleNumber ? `Vehicle: *${d.vehicleNumber}*` : '',
     d.mode ? `Delivery Mode: *${d.mode}*` : '',
     `Current Status: *${order.status}*`,
   ]
     .filter(Boolean)
     .join('\n');
 }
-  // ==================== AUTH ====================
+
+function createRouter(io) {
+  const router = express.Router();
+
+  // ==================== AUTH & RBAC ====================
   router.post('/auth/login', async (req, res) => {
     try {
       const { pin, email, password } = req.body || {};
@@ -190,14 +216,18 @@ function formatRiderAssignedWhatsApp(order) {
         }
       } else if (email && password) {
         user = await User.findOne({ email: String(email).trim().toLowerCase(), isActive: true });
-        if (user && user.passwordHash) {
+        if (!user || !user.passwordHash) {
+          user = null;
+        } else {
           const ok = await bcrypt.compare(String(password), user.passwordHash);
           if (!ok) user = null;
         }
       }
 
       if (!user) {
-        return res.status(401).json({ success: false, message: 'Invalid login credentials or PIN.' });
+        return res
+          .status(401)
+          .json({ success: false, message: 'Invalid login credentials or PIN.' });
       }
 
       const token = jwt.sign({ userId: user._id, role: user.role }, JWT_SECRET, {
@@ -209,7 +239,13 @@ function formatRiderAssignedWhatsApp(order) {
       return res.json({
         success: true,
         token,
-        user: { _id: user._id, name: user.name, email: user.email, role: user.role },
+        user: {
+          _id: user._id,
+          name: user.name,
+          email: user.email,
+          role: user.role,
+          permissions: user.permissions || [],
+        },
       });
     } catch (err) {
       return res.status(500).json({ success: false, message: err.message });
@@ -219,9 +255,75 @@ function formatRiderAssignedWhatsApp(order) {
   router.get('/auth/me', requireAuth, (req, res) => {
     return res.json({
       success: true,
-      user: { _id: req.user._id, name: req.user.name, email: req.user.email, role: req.user.role },
+      user: {
+        _id: req.user._id,
+        name: req.user.name,
+        email: req.user.email,
+        role: req.user.role,
+        permissions: req.user.permissions || [],
+      },
     });
   });
+
+  const handleRoleUpdate = async (req, res) => {
+    try {
+      if (!isRoleManager(req.user)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden: Only Super Admin or Owner can assign roles.',
+        });
+      }
+
+      const { role: newRole, permissions } = req.body || {};
+
+      if (!newRole || !ALLOWED_ROLES.includes(newRole)) {
+        return res.status(400).json({
+          success: false,
+          message: `Invalid role. Allowed roles: ${ALLOWED_ROLES.join(', ')}`,
+        });
+      }
+
+      const targetUser = await User.findById(req.params.id);
+      if (!targetUser) {
+        return res.status(404).json({ success: false, message: 'User not found' });
+      }
+
+      const actorIsSuper = isSuperAdmin(req.user);
+      const targetIsSuper = normalizeRole(targetUser.role) === 'super admin';
+      const assigningSuper = normalizeRole(newRole) === 'super admin';
+
+      if ((assigningSuper || targetIsSuper) && !actorIsSuper) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden: Only Super Admin can assign or modify Super Admin privileges.',
+        });
+      }
+
+      targetUser.role = newRole;
+      if (Array.isArray(permissions)) {
+        targetUser.permissions = permissions;
+      }
+
+      await targetUser.save();
+
+      return res.json({
+        success: true,
+        message: 'Role updated successfully',
+        user: {
+          id: targetUser._id,
+          name: targetUser.name,
+          email: targetUser.email,
+          role: targetUser.role,
+          permissions: targetUser.permissions || [],
+        },
+      });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  };
+
+  router.patch('/:id/role', requireAuth, handleRoleUpdate);
+  router.patch('/users/:id/role', requireAuth, handleRoleUpdate);
 
   // ==================== PUBLIC STOREFRONT ====================
   router.get('/storefront', async (req, res) => {
@@ -254,11 +356,11 @@ function formatRiderAssignedWhatsApp(order) {
     async (req, res) => {
       try {
         const current = await getOrCreateSettings();
-        const body = req.body || {};
-        const nextNightOps = body.nightOps
+        const { _id, singletonKey, ...restBody } = req.body || {};
+        const nextNightOps = restBody.nightOps
           ? {
               ...(current.nightOps?.toObject ? current.nightOps.toObject() : current.nightOps || {}),
-              ...body.nightOps,
+              ...restBody.nightOps,
             }
           : current.nightOps;
 
@@ -267,12 +369,19 @@ function formatRiderAssignedWhatsApp(order) {
 
         const updated = await ModelToUse.findOneAndUpdate(
           filter,
-          { $set: { ...body, nightOps: nextNightOps } },
+          { $set: { ...restBody, nightOps: nextNightOps } },
           { new: true, runValidators: true }
         );
 
-        io.emit('store:updated', updated);
-        await logActivity(req.user.name, req.user.role, 'Update Store Settings', 'Updated kitchen & night ops rules');
+        const socketIo = req.app.get('io') || io;
+        socketIo?.emit('store:updated', updated);
+        socketIo?.emit('store:settings_updated', updated);
+        await logActivity(
+          req.user.name,
+          req.user.role,
+          'Update Store Settings',
+          'Updated kitchen & night ops rules'
+        );
         return res.json({ success: true, settings: updated });
       } catch (err) {
         return res.status(500).json({ success: false, message: err.message });
@@ -284,23 +393,64 @@ function formatRiderAssignedWhatsApp(order) {
   router.post('/coupons/validate', async (req, res) => {
     try {
       const { code, subtotal = 0, phone = '' } = req.body || {};
-      const coupon = await Coupon.findOne({ code: String(code || '').trim().toUpperCase(), isActive: true });
+      const cleanCode = String(code || '').trim().toUpperCase();
+      const cleanPhone = normalizeTenDigitPhone(phone);
+
+      const coupon = await Coupon.findOne({ code: cleanCode, isActive: true });
       if (!coupon) {
-        return res.status(404).json({ success: false, message: 'Invalid or inactive coupon code.' });
+        return res
+          .status(404)
+          .json({ success: false, message: 'Invalid or inactive coupon code.' });
       }
       if (coupon.expiryDate && new Date(coupon.expiryDate) < new Date()) {
         return res.status(400).json({ success: false, message: 'Coupon has expired.' });
       }
       if (Number(subtotal) < Number(coupon.minOrderValue || 0)) {
-        return res.status(400).json({ success: false, message: `Minimum order value is ₹${coupon.minOrderValue}.` });
+        return res.status(400).json({
+          success: false,
+          message: `Minimum order value is ₹${coupon.minOrderValue}.`,
+        });
       }
       if (coupon.usageLimit && coupon.usedCount >= coupon.usageLimit) {
         return res.status(400).json({ success: false, message: 'Coupon usage limit reached.' });
       }
-      if (coupon.firstOrderOnly && phone) {
-        const prevOrders = await Order.countDocuments({ 'customerSnapshot.phone': String(phone).trim() });
+
+      if (coupon.oneTimePerUser !== false) {
+        if (cleanPhone.length !== 10) {
+          return res.status(400).json({
+            success: false,
+            message: 'Coupon apply karne ke liye valid 10-digit mobile number zaroori hai.',
+          });
+        }
+        const alreadyUsedInCoupon = (coupon.usedByPhones || []).includes(cleanPhone);
+        const alreadyUsedInOrder = await Order.exists({
+          couponCode: coupon.code,
+          $or: [
+            { customerPhone: cleanPhone },
+            { 'customerSnapshot.phone': { $regex: `${cleanPhone}$` } },
+          ],
+          status: { $nin: ['Cancelled', 'Rejected'] },
+        });
+        if (alreadyUsedInCoupon || alreadyUsedInOrder) {
+          return res.status(400).json({
+            success: false,
+            message: 'You have already used this coupon (Already used).',
+          });
+        }
+      }
+
+      if (coupon.firstOrderOnly && cleanPhone.length === 10) {
+        const prevOrders = await Order.countDocuments({
+          $or: [
+            { customerPhone: cleanPhone },
+            { 'customerSnapshot.phone': { $regex: `${cleanPhone}$` } },
+          ],
+          status: { $nin: ['Cancelled', 'Rejected'] },
+        });
         if (prevOrders > 0) {
-          return res.status(400).json({ success: false, message: 'Coupon valid only for first order.' });
+          return res
+            .status(400)
+            .json({ success: false, message: 'Coupon valid only for first order.' });
         }
       }
 
@@ -317,7 +467,13 @@ function formatRiderAssignedWhatsApp(order) {
 
       return res.json({
         success: true,
-        coupon: { code: coupon.code, discountAmount, discountType: coupon.discountType },
+        coupon: {
+          code: coupon.code,
+          discountAmount,
+          discountType: coupon.discountType,
+          oneTimePerUser: coupon.oneTimePerUser !== false,
+          termsAndConditions: coupon.termsAndConditions || '',
+        },
       });
     } catch (err) {
       return res.status(500).json({ success: false, message: err.message });
@@ -335,7 +491,17 @@ function formatRiderAssignedWhatsApp(order) {
 
   router.post('/coupons', requireAuth, async (req, res) => {
     try {
-      const coupon = await Coupon.create(req.body);
+      const body = req.body || {};
+      const cleanCode = String(body.code || '').trim().toUpperCase();
+      if (!cleanCode) {
+        return res.status(400).json({ success: false, message: 'Coupon code is required.' });
+      }
+      const coupon = await Coupon.create({
+        ...body,
+        code: cleanCode,
+        oneTimePerUser: body.oneTimePerUser !== false,
+        termsAndConditions: String(body.termsAndConditions || '').trim(),
+      });
       return res.status(201).json({ success: true, coupon });
     } catch (err) {
       return res.status(400).json({ success: false, message: err.message });
@@ -344,7 +510,16 @@ function formatRiderAssignedWhatsApp(order) {
 
   router.patch('/coupons/:id', requireAuth, async (req, res) => {
     try {
-      const coupon = await Coupon.findByIdAndUpdate(req.params.id, { $set: req.body }, { new: true });
+      const updates = { ...(req.body || {}) };
+      if (updates.code) updates.code = String(updates.code).trim().toUpperCase();
+      const coupon = await Coupon.findByIdAndUpdate(
+        req.params.id,
+        { $set: updates },
+        { new: true, runValidators: true }
+      );
+      if (!coupon) {
+        return res.status(404).json({ success: false, message: 'Coupon not found.' });
+      }
       return res.json({ success: true, coupon });
     } catch (err) {
       return res.status(400).json({ success: false, message: err.message });
@@ -360,17 +535,62 @@ function formatRiderAssignedWhatsApp(order) {
     }
   });
 
-  // ==================== ORDERS & LIVE TRACKING ====================
+  // ==================== ORDERS, CUSTOMER HISTORY & LIVE TRACKING ====================
+  router.get('/orders/customer/:phone', async (req, res) => {
+    try {
+      const cleanPhone = normalizeTenDigitPhone(req.params.phone);
+      if (cleanPhone.length !== 10) {
+        return res.status(400).json({
+          success: false,
+          message: 'Please provide a valid 10-digit phone number.',
+        });
+      }
+
+      const orders = await Order.find({
+        $or: [
+          { customerPhone: cleanPhone },
+          { customerPhone: new RegExp(`${cleanPhone}$`) },
+          { 'customerSnapshot.phone': cleanPhone },
+          { 'customerSnapshot.phone': new RegExp(`${cleanPhone}$`) },
+        ],
+      })
+        .sort({ createdAt: -1 })
+        .limit(50)
+        .lean();
+
+      return res.json({ success: true, orders });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
   router.get('/orders/track/:identifier', async (req, res) => {
     try {
       const ident = String(req.params.identifier || '').trim();
-      const order = await Order.findOne({
-        $or: [{ orderNumber: new RegExp(`^${ident}$`, 'i') }, { 'customerSnapshot.phone': ident }],
-      })
-        .sort({ createdAt: -1 })
-        .lean();
+      if (!ident) {
+        return res.status(400).json({ success: false, message: 'Order ID or phone is required.' });
+      }
+
+      const safeIdent = escapeRegex(ident);
+      const phone10 = normalizeTenDigitPhone(ident);
+      const orConditions = [
+        { orderNumber: new RegExp(`^${safeIdent}$`, 'i') },
+        { 'customerSnapshot.phone': ident },
+        { customerPhone: ident },
+      ];
+      if (phone10.length === 10) {
+        orConditions.push({ customerPhone: phone10 });
+        orConditions.push({ customerPhone: new RegExp(`${phone10}$`) });
+        orConditions.push({ 'customerSnapshot.phone': phone10 });
+        orConditions.push({ 'customerSnapshot.phone': new RegExp(`${phone10}$`) });
+      }
+
+      const order = await Order.findOne({ $or: orConditions }).sort({ createdAt: -1 }).lean();
       if (!order) {
-        return res.status(404).json({ success: false, message: 'No order found for that ID or mobile number.' });
+        return res.status(404).json({
+          success: false,
+          message: 'No order found for that ID or mobile number.',
+        });
       }
       return res.json({ success: true, order });
     } catch (err) {
@@ -395,98 +615,361 @@ function formatRiderAssignedWhatsApp(order) {
     try {
       const settings = await getOrCreateSettings();
       const body = req.body || {};
-      const items = Array.isArray(body.items) ? body.items : [];
-      if (items.length === 0) {
-        return res.status(400).json({ success: false, message: 'Order must contain at least one item.' });
+      const rawItems = Array.isArray(body.items) ? body.items : [];
+      if (rawItems.length === 0) {
+        return res
+          .status(400)
+          .json({ success: false, message: 'Order must contain at least one item.' });
       }
 
-      const productDocs = await Product.find({ _id: { $in: items.map((i) => i.productId).filter(Boolean) } }).lean();
+      const socketIo = req.app.get('io') || io;
+      const cust = body.customer || body.customerSnapshot || {};
+      const resolvedName = String(body.customerName || cust.name || '').trim();
+      const rawPhone = body.customerPhone || cust.phone || '';
+      const cleanPhone = normalizeTenDigitPhone(rawPhone);
+      const resolvedAddress = String(body.address || cust.address || '').trim();
+      const resolvedArea = String(body.area || cust.area || settings.city || 'Indore').trim();
+      const source = body.source || 'Own Website';
+
+      const productIds = rawItems
+        .map((i) => i?.productId || i?._id || i?.id)
+        .filter(Boolean);
+      const productDocs = productIds.length
+        ? await Product.find({ _id: { $in: productIds } }).lean()
+        : [];
       const costMap = new Map(productDocs.map((p) => [String(p._id), Number(p.foodCost || 0)]));
 
-      const enrichedItems = items.map((it) => ({
-        productId: it.productId || '',
-        name: it.name,
-        qty: Number(it.qty) || 1,
-        price: Number(it.price) || 0,
-        foodCost: costMap.get(String(it.productId)) || Number(it.foodCost) || 0,
-        variant: it.variant || '',
-        addOns: it.addOns || [],
-        note: it.note || '',
-      }));
+      const enrichedItems = rawItems
+        .map((it) => {
+          const prodId = String(it?.productId || it?._id || it?.id || '').trim();
+          return {
+            productId: prodId,
+            name: String(it?.name || '').trim(),
+            qty: Math.max(1, Math.floor(Number(it?.qty ?? it?.quantity ?? 1) || 1)),
+            price: Math.max(0, Number(it?.price) || 0),
+            foodCost: costMap.get(prodId) || Math.max(0, Number(it?.foodCost) || 0),
+            variant: String(it?.variant || '').trim(),
+            addOns: Array.isArray(it?.addOns) ? it.addOns : [],
+            note: String(it?.note ?? it?.notes ?? '').trim(),
+          };
+        })
+        .filter((item) => item.name.length > 0);
 
+      if (enrichedItems.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'Valid item name is required for each order item.',
+        });
+      }
+
+      // 1. Merge into existing bill if kitchen has not accepted yet
+      if (body.appendToOrderId || body.appendToOrderNumber) {
+        const existingOrder = await Order.findOne(
+          body.appendToOrderId
+            ? { _id: body.appendToOrderId }
+            : { orderNumber: body.appendToOrderNumber }
+        );
+        if (!existingOrder) {
+          return res.status(404).json({ success: false, message: 'Existing bill not found.' });
+        }
+        if (!['New', 'Placed', 'Pending', 'Scheduled'].includes(existingOrder.status)) {
+          return res.status(400).json({
+            success: false,
+            message: 'Kitchen has already accepted this order, cannot merge new items.',
+          });
+        }
+
+        existingOrder.items.push(...enrichedItems);
+        const mergedSubtotal = existingOrder.items.reduce(
+          (sum, i) => sum + Number(i.price || 0) * Number(i.qty || 1),
+          0
+        );
+        const mergedDeliveryFee =
+          mergedSubtotal >= Number(settings.freeDeliveryThreshold || 199)
+            ? 0
+            : Number(settings.deliveryFee || 35);
+        const mergedDiscount = Math.min(mergedSubtotal, Number(existingOrder.discountAmount || 0));
+        const mergedTax = Math.round(
+          Math.max(0, mergedSubtotal - mergedDiscount) * ((Number(settings.taxPercentage) || 5) / 100)
+        );
+        const mergedTip =
+          Number(existingOrder.tipAmount || 0) + Math.max(0, Number(body.tipAmount) || 0);
+        const mergedTotal = Math.max(
+          0,
+          mergedSubtotal - mergedDiscount + mergedDeliveryFee + mergedTax + mergedTip
+        );
+
+        existingOrder.subtotal = mergedSubtotal;
+        existingOrder.deliveryFee = mergedDeliveryFee;
+        existingOrder.taxAmount = mergedTax;
+        existingOrder.tipAmount = mergedTip;
+        existingOrder.totalAmount = mergedTotal;
+        if (body.cookingInstructions) {
+          existingOrder.cookingInstructions = [
+            existingOrder.cookingInstructions,
+            String(body.cookingInstructions).trim(),
+          ]
+            .filter(Boolean)
+            .join(' | ');
+        }
+        existingOrder.statusHistory.push({
+          status: existingOrder.status,
+          by: resolvedName || existingOrder.customerSnapshot?.name || 'Customer',
+          note: `Added ${enrichedItems.length} item(s) to same bill`,
+          at: new Date(),
+        });
+
+        await existingOrder.save();
+        await Payment.findOneAndUpdate(
+          { orderId: existingOrder._id },
+          {
+            $set: { amount: existingOrder.totalAmount },
+            $setOnInsert: {
+              orderNumber: existingOrder.orderNumber,
+              method: existingOrder.paymentMethod,
+              status: existingOrder.paymentStatus,
+            },
+          },
+          { upsert: true }
+        );
+
+        const freshMerged = await Order.findById(existingOrder._id).lean();
+        emitScopedOrderUpdate(socketIo, freshMerged, 'order:updated');
+        return res.status(200).json({ success: true, merged: true, order: freshMerged });
+      }
+
+      // 2. Validate customer details & schedule / kitchen open state
+      if (source === 'Own Website' && (!resolvedName || cleanPhone.length !== 10 || !resolvedAddress)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Customer name, 10-digit phone number, and delivery address are required.',
+        });
+      }
+
+      const scheduledDate =
+        body.isScheduled && body.scheduledFor ? new Date(body.scheduledFor) : null;
+      const validSchedule =
+        Boolean(body.isScheduled) && scheduledDate && !Number.isNaN(scheduledDate.getTime());
+
+      const kitchenClosed =
+        settings.isKitchenOpen !== undefined
+          ? settings.isKitchenOpen === false
+          : settings.isOpen === false;
+
+      if (kitchenClosed && !validSchedule) {
+        return res.status(400).json({
+          success: false,
+          message:
+            settings.closedMessage ||
+            'Kitchen is currently closed for instant orders. You can schedule an order.',
+        });
+      }
+
+      // 3. Pricing & Coupon calculation
       const subtotal = enrichedItems.reduce((sum, i) => sum + i.price * i.qty, 0);
       let discountAmount = 0;
+      let appliedCouponCode = '';
+
       if (body.couponCode) {
-        const coupon = await Coupon.findOne({ code: String(body.couponCode).toUpperCase(), isActive: true });
-        if (coupon && subtotal >= Number(coupon.minOrderValue || 0)) {
-          discountAmount =
-            coupon.discountType === 'FLAT'
-              ? Number(coupon.discountValue || 0)
-              : Math.round((subtotal * Number(coupon.discountValue || 0)) / 100);
-          if (coupon.maxDiscount > 0) discountAmount = Math.min(discountAmount, coupon.maxDiscount);
-          coupon.usedCount = Number(coupon.usedCount || 0) + 1;
-          await coupon.save();
+        const cleanCode = String(body.couponCode).trim().toUpperCase();
+        const coupon = await Coupon.findOne({ code: cleanCode, isActive: true });
+        if (!coupon) {
+          return res
+            .status(400)
+            .json({ success: false, message: 'Invalid or inactive coupon code.' });
         }
+        if (coupon.expiryDate && new Date(coupon.expiryDate) < new Date()) {
+          return res.status(400).json({ success: false, message: 'Coupon has expired.' });
+        }
+        if (coupon.usageLimit && coupon.usedCount >= coupon.usageLimit) {
+          return res.status(400).json({ success: false, message: 'Coupon usage limit reached.' });
+        }
+        if (subtotal < Number(coupon.minOrderValue || 0)) {
+          return res.status(400).json({
+            success: false,
+            message: `Minimum order value for coupon ${cleanCode} is ₹${coupon.minOrderValue}.`,
+          });
+        }
+
+        if (coupon.oneTimePerUser !== false) {
+          if (cleanPhone.length !== 10) {
+            return res.status(400).json({
+              success: false,
+              message: 'Coupon use karne ke liye 10-digit mobile number zaroori hai.',
+            });
+          }
+          const alreadyUsedInCoupon = (coupon.usedByPhones || []).includes(cleanPhone);
+          const alreadyUsedInOrder = await Order.exists({
+            couponCode: coupon.code,
+            $or: [
+              { customerPhone: cleanPhone },
+              { 'customerSnapshot.phone': { $regex: `${cleanPhone}$` } },
+            ],
+            status: { $nin: ['Cancelled', 'Rejected'] },
+          });
+          if (alreadyUsedInCoupon || alreadyUsedInOrder) {
+            return res.status(400).json({
+              success: false,
+              message: 'You have already used this coupon (Already used).',
+            });
+          }
+        }
+
+        if (coupon.firstOrderOnly && cleanPhone.length === 10) {
+          const prevOrders = await Order.countDocuments({
+            $or: [
+              { customerPhone: cleanPhone },
+              { 'customerSnapshot.phone': { $regex: `${cleanPhone}$` } },
+            ],
+            status: { $nin: ['Cancelled', 'Rejected'] },
+          });
+          if (prevOrders > 0) {
+            return res
+              .status(400)
+              .json({ success: false, message: 'Coupon valid only for first order.' });
+          }
+        }
+
+        discountAmount =
+          coupon.discountType === 'FLAT'
+            ? Number(coupon.discountValue || 0)
+            : Math.round((subtotal * Number(coupon.discountValue || 0)) / 100);
+        if (coupon.maxDiscount > 0) {
+          discountAmount = Math.min(discountAmount, Number(coupon.maxDiscount));
+        }
+        discountAmount = Math.max(0, Math.min(discountAmount, subtotal));
+        appliedCouponCode = coupon.code;
+      } else if (body.discountAmount !== undefined || body.discount !== undefined) {
+        discountAmount = Math.max(
+          0,
+          Math.min(subtotal, Number(body.discountAmount ?? body.discount ?? 0) || 0)
+        );
       }
 
       const deliveryFee =
         body.deliveryFee !== undefined
-          ? Number(body.deliveryFee)
+          ? Math.max(0, Number(body.deliveryFee) || 0)
           : subtotal >= Number(settings.freeDeliveryThreshold || 199)
           ? 0
           : Number(settings.deliveryFee || 35);
 
       const taxAmount =
         body.taxAmount !== undefined
-          ? Number(body.taxAmount)
-          : Math.round(Math.max(0, subtotal - discountAmount) * ((Number(settings.taxPercentage) || 5) / 100));
+          ? Math.max(0, Number(body.taxAmount) || 0)
+          : Math.round(
+              Math.max(0, subtotal - discountAmount) * ((Number(settings.taxPercentage) || 5) / 100)
+            );
 
-      const totalAmount = Math.max(0, subtotal - discountAmount + deliveryFee + taxAmount);
-      const count = await Order.countDocuments();
-      const orderNumber = `CK-${1001 + count}`;
+      const tipAmount = Math.max(0, Number(body.tipAmount) || 0);
+      const totalAmount = Math.max(
+        0,
+        subtotal - discountAmount + deliveryFee + taxAmount + tipAmount
+      );
 
-      const cust = body.customer || body.customerSnapshot || {};
+      // 4. ETA & Auto-cancel deadline
+      const etaMins = Math.min(
+        180,
+        Math.max(5, Number(body.etaMins || settings.defaultEtaMins || 30))
+      );
+      const baseTimeMs = validSchedule ? scheduledDate.getTime() : Date.now();
+      const estimatedDeliveryAt = new Date(baseTimeMs + etaMins * 60 * 1000);
+
+      const autoCancelIfNotAccepted =
+        body.autoCancelIfNotAccepted !== undefined
+          ? Boolean(body.autoCancelIfNotAccepted)
+          : Boolean(validSchedule);
+      const cancelMins = Math.max(2, Number(body.autoCancelAfterMins) || 10);
+      const autoCancelAt = autoCancelIfNotAccepted
+        ? validSchedule
+          ? scheduledDate
+          : new Date(baseTimeMs + cancelMins * 60 * 1000)
+        : null;
+
+      const orderNumber = await generateUniqueOrderNumber();
+      const paymentMethod = String(body.paymentMethod || 'UPI').trim();
+      const isCodOrCash = ['COD', 'CASH', 'CASH ON DELIVERY'].includes(
+        paymentMethod.toUpperCase()
+      );
+      const initialPaymentStatus =
+        body.paymentStatus ||
+        (source !== 'Own Website' && !isCodOrCash
+          ? 'Paid'
+          : isCodOrCash
+          ? 'Pending (COD)'
+          : 'Pending');
+      const initialStatus = validSchedule ? 'Scheduled' : 'New';
+
       const order = await Order.create({
         orderNumber,
-        source: body.source || 'Own Website',
-        status: 'New',
+        source,
+        status: initialStatus,
         priority: body.priority || 'Normal',
+        customerPhone: cleanPhone || String(rawPhone || '').trim(),
         customerSnapshot: {
-          name: cust.name || 'Walk-in Guest',
-          phone: cust.phone || '',
-          address: cust.address || '',
-          area: cust.area || settings.city,
+          name: resolvedName || 'Walk-in Guest',
+          phone: cleanPhone || String(rawPhone || '').trim(),
+          address: resolvedAddress,
+          area: resolvedArea,
         },
         items: enrichedItems,
         subtotal,
         discountAmount,
-        couponCode: body.couponCode || '',
+        couponCode: appliedCouponCode,
         deliveryFee,
         taxAmount,
+        tipAmount,
         totalAmount,
+        isScheduled: validSchedule,
+        scheduledFor: validSchedule ? scheduledDate : null,
+        autoCancelIfNotAccepted,
+        autoCancelAfterMins: cancelMins,
+        autoCancelAt,
+        autoCancelled: false,
         estimatedPrepMins: Number(body.estimatedPrepMins) || 18,
-        cookingInstructions: body.cookingInstructions || '',
-        paymentMethod: body.paymentMethod || 'UPI',
-        paymentStatus: body.paymentMethod === 'Cash' ? 'Pending' : 'Paid',
-        statusHistory: [{ status: 'New', by: cust.name || 'Customer', note: 'Order placed', at: new Date() }],
+        etaMins,
+        estimatedDeliveryAt,
+        cookingInstructions: String(body.cookingInstructions || '').trim(),
+        paymentMethod,
+        paymentStatus: initialPaymentStatus,
+        statusHistory: [
+          {
+            status: initialStatus,
+            by: resolvedName || 'Customer',
+            note: validSchedule
+              ? `Scheduled for ${scheduledDate.toLocaleString('en-IN')}`
+              : 'Order placed',
+            at: new Date(),
+          },
+        ],
       });
 
-      if (cust.phone) {
-        const existingCust = await Customer.findOne({ phone: String(cust.phone).trim() });
+      if (appliedCouponCode) {
+        const updateQuery = cleanPhone
+          ? { $addToSet: { usedByPhones: cleanPhone }, $inc: { usedCount: 1 } }
+          : { $inc: { usedCount: 1 } };
+        await Coupon.updateOne({ code: appliedCouponCode }, updateQuery);
+      }
+
+      if (cleanPhone || rawPhone) {
+        const lookupPhone = cleanPhone || String(rawPhone).trim();
+        const existingCust = await Customer.findOne({
+          $or: [{ phone: lookupPhone }, { phone: String(rawPhone || '').trim() }],
+        });
         if (existingCust) {
           existingCust.ordersCount = Number(existingCust.ordersCount || 0) + 1;
           existingCust.totalSpent = Number(existingCust.totalSpent || 0) + totalAmount;
-          existingCust.loyaltyPoints = Number(existingCust.loyaltyPoints || 0) + Math.floor(totalAmount / 20);
-          if (cust.name) existingCust.name = cust.name;
-          if (cust.address) existingCust.address = cust.address;
-          if (cust.area) existingCust.area = cust.area;
+          existingCust.loyaltyPoints =
+            Number(existingCust.loyaltyPoints || 0) + Math.floor(totalAmount / 20);
+          if (resolvedName) existingCust.name = resolvedName;
+          if (resolvedAddress) existingCust.address = resolvedAddress;
+          if (resolvedArea) existingCust.area = resolvedArea;
           await existingCust.save();
         } else {
           await Customer.create({
-            name: cust.name || 'Customer',
-            phone: String(cust.phone).trim(),
-            address: cust.address || '',
-            area: cust.area || '',
+            name: resolvedName || 'Customer',
+            phone: lookupPhone,
+            address: resolvedAddress,
+            area: resolvedArea,
             ordersCount: 1,
             totalSpent: totalAmount,
             loyaltyPoints: Math.floor(totalAmount / 20),
@@ -502,15 +985,28 @@ function formatRiderAssignedWhatsApp(order) {
         status: order.paymentStatus,
       });
 
-      io.emit('order:created', order);
-      await pushNotification(io, {
+      const freshOrder = await Order.findById(order._id).lean();
+      emitScopedOrderUpdate(socketIo, freshOrder || order, 'order:created');
+      await pushNotification(socketIo, {
         type: 'order',
         severity: 'info',
         title: `New Order ${order.orderNumber}`,
         message: `${order.source} • ₹${order.totalAmount} (${enrichedItems.length} item line(s))`,
       });
 
-      return res.status(201).json({ success: true, order });
+      const waLink =
+        cleanPhone || rawPhone
+          ? await sendWhatsAppMessage({
+              toPhone: cleanPhone || rawPhone,
+              message: formatOrderPlacedWhatsApp(order),
+            })
+          : null;
+
+      return res.status(201).json({
+        success: true,
+        order: freshOrder || order,
+        whatsappUrl: waLink?.whatsappUrl || '',
+      });
     } catch (err) {
       return res.status(500).json({ success: false, message: err.message });
     }
@@ -518,40 +1014,89 @@ function formatRiderAssignedWhatsApp(order) {
 
   router.patch('/orders/:id/status', requireAuth, async (req, res) => {
     try {
-      const { status, cancellationReason, updatedBy } = req.body || {};
+      const { status, etaMins, cancellationReason, updatedBy, by, note } = req.body || {};
       const order = await Order.findById(req.params.id);
       if (!order) {
         return res.status(404).json({ success: false, message: 'Order not found.' });
       }
 
-      order.status = status;
-      if (cancellationReason) order.cancellationReason = cancellationReason;
-      if (status === 'Out for Delivery' && !order.delivery?.pickedUpAt) {
-        order.delivery = { ...(order.delivery || {}), pickedUpAt: new Date() };
-      }
-      if (status === 'Delivered') {
-        order.delivery = { ...(order.delivery || {}), deliveredAt: new Date() };
-        if (order.paymentMethod === 'Cash') order.paymentStatus = 'Paid';
+      const nextStatus = String(status || order.status).trim();
+      const normalizedMethod = String(order.paymentMethod || '').trim().toUpperCase();
+      const isCodOrCash = ['COD', 'CASH', 'CASH ON DELIVERY'].includes(normalizedMethod);
+      const upperPayStatus = String(order.paymentStatus || '').trim().toUpperCase();
+      const isPaymentVerified =
+        ['PAID', 'PAID (VERIFIED)', 'VERIFIED'].includes(upperPayStatus) ||
+        upperPayStatus.startsWith('PAID');
+
+      if (
+        !isCodOrCash &&
+        !['Rejected', 'Cancelled', 'Refunded'].includes(nextStatus) &&
+        !isPaymentVerified
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: 'UPI payment verify kiye bina order Accept ya aage process nahi ho sakta.',
+        });
       }
 
+      const settings = await getOrCreateSettings();
+      const resolvedEtaMins =
+        etaMins !== undefined && Number(etaMins) > 0
+          ? Math.min(180, Math.max(5, Number(etaMins)))
+          : Number(order.etaMins || settings.defaultEtaMins || 30);
+
+      order.status = nextStatus;
+      order.etaMins = resolvedEtaMins;
+      if (etaMins !== undefined || !order.estimatedDeliveryAt) {
+        order.estimatedDeliveryAt = new Date(Date.now() + resolvedEtaMins * 60 * 1000);
+      }
+
+      if (cancellationReason) order.cancellationReason = cancellationReason;
+
+      const dispatchStatuses = ['Dispatched', 'Out for Delivery', 'PickedUp'];
+      if (dispatchStatuses.includes(nextStatus)) {
+        order.delivery = {
+          ...(order.delivery || {}),
+          pickedUpAt: order.delivery?.pickedUpAt || new Date(),
+          dispatchedAt: order.delivery?.dispatchedAt || new Date(),
+        };
+      }
+
+      if (nextStatus === 'Delivered') {
+        order.delivery = {
+          ...(order.delivery || {}),
+          deliveredAt: order.delivery?.deliveredAt || new Date(),
+        };
+        if (isCodOrCash) {
+          order.paymentStatus = 'Paid (COD Collected)';
+        }
+      }
+
+      order.statusHistory = Array.isArray(order.statusHistory) ? order.statusHistory : [];
       order.statusHistory.push({
-        status,
-        by: updatedBy || req.user.name,
-        note: cancellationReason || '',
+        status: nextStatus,
+        by: updatedBy || by || req.user?.name || 'Kitchen / Admin',
+        note: cancellationReason || note || `Status updated to ${nextStatus}`,
         at: new Date(),
       });
 
       await order.save();
 
-      if (status === 'Delivered') {
-        await deductRecipeStockOnce(order._id, io);
+      const socketIo = req.app.get('io') || io;
+      if (nextStatus === 'Delivered') {
+        await deductRecipeStockOnce(order._id, socketIo);
       }
 
       const freshOrder = await Order.findById(order._id).lean();
-      io.emit('order:updated', freshOrder);
-      await logActivity(req.user.name, req.user.role, 'Order Status Update', `${order.orderNumber} -> ${status}`);
+      emitScopedOrderUpdate(socketIo, freshOrder || order, 'order:updated');
+      await logActivity(
+        req.user?.name || 'Admin',
+        req.user?.role || 'Staff',
+        'Order Status Update',
+        `${order.orderNumber} -> ${nextStatus}`
+      );
 
-      return res.json({ success: true, order: freshOrder });
+      return res.json({ success: true, order: freshOrder || order });
     } catch (err) {
       return res.status(500).json({ success: false, message: err.message });
     }
@@ -559,20 +1104,41 @@ function formatRiderAssignedWhatsApp(order) {
 
   router.patch('/orders/:id/delivery', requireAuth, async (req, res) => {
     try {
-      const { mode, partnerName, partnerPhone, deliveryCharge } = req.body || {};
+      const { mode, partnerId, partnerName, partnerPhone, vehicleNumber, deliveryCharge } =
+        req.body || {};
       const order = await Order.findById(req.params.id);
       if (!order) return res.status(404).json({ success: false, message: 'Order not found.' });
 
+      if (partnerId) order.assignedPartnerId = partnerId;
+      order.rider = {
+        ...(order.rider || {}),
+        partnerId: partnerId ?? order.rider?.partnerId ?? '',
+        name: partnerName ?? order.rider?.name ?? '',
+        phone: partnerPhone ?? order.rider?.phone ?? '',
+        vehicleNumber: vehicleNumber ?? order.rider?.vehicleNumber ?? '',
+      };
       order.delivery = {
         ...(order.delivery || {}),
         mode: mode || order.delivery?.mode || 'Self Delivery',
+        partnerId: partnerId ?? order.delivery?.partnerId ?? '',
         partnerName: partnerName ?? order.delivery?.partnerName,
         partnerPhone: partnerPhone ?? order.delivery?.partnerPhone,
+        vehicleNumber: vehicleNumber ?? order.delivery?.vehicleNumber ?? '',
       };
       if (deliveryCharge !== undefined) order.deliveryFee = Number(deliveryCharge) || 0;
       await order.save();
-      io.emit('order:updated', order);
-      return res.json({ success: true, order });
+
+      if (order.customerSnapshot?.phone) {
+        await sendWhatsAppMessage({
+          toPhone: order.customerSnapshot.phone,
+          message: formatRiderAssignedWhatsApp(order),
+        });
+      }
+
+      const freshOrder = await Order.findById(order._id).lean();
+      const socketIo = req.app.get('io') || io;
+      emitScopedOrderUpdate(socketIo, freshOrder || order, 'order:updated');
+      return res.json({ success: true, order: freshOrder || order });
     } catch (err) {
       return res.status(500).json({ success: false, message: err.message });
     }
@@ -612,72 +1178,155 @@ function formatRiderAssignedWhatsApp(order) {
         notes: reason || '',
       });
 
-      io.emit('order:updated', order);
-      return res.json({ success: true, order });
+      const freshOrder = await Order.findById(order._id).lean();
+      const socketIo = req.app.get('io') || io;
+      emitScopedOrderUpdate(socketIo, freshOrder || order, 'order:updated');
+      return res.json({ success: true, order: freshOrder || order });
     } catch (err) {
       return res.status(500).json({ success: false, message: err.message });
     }
   });
 
-   // ==================== payment ====================
-router.patch('/orders/:id/payment', async (req, res) => {
-  try {
-    const {
-      paymentRef = '',
-      customerUpiId = '',
-      status = 'Pending Verification',
-    } = req.body || {};
+  // ==================== PAYMENT ====================
+  router.patch('/orders/:id/payment', async (req, res) => {
+    try {
+      const {
+        paymentMethod = '',
+        paymentRef = '',
+        customerUpiId = '',
+        upiIdValue = '',
+        paymentStatus = '',
+        status = '',
+      } = req.body || {};
 
-    const order = await Order.findById(req.params.id);
-    if (!order) {
-      return res.status(404).json({ success: false, message: 'Order not found.' });
-    }
+      const order = await Order.findById(req.params.id);
+      if (!order) {
+        return res.status(404).json({ success: false, message: 'Order not found.' });
+      }
 
-    const allowedStatuses = ['Pending', 'Pending Verification', 'Paid', 'Failed'];
-    const nextStatus = allowedStatuses.includes(status) ? status : 'Pending Verification';
+      const socketIo = req.app.get('io') || io;
+      const normalizedMethod = String(paymentMethod || '').trim().toUpperCase();
+      const actorName = order.customerSnapshot?.name || 'Customer';
+      order.statusHistory = Array.isArray(order.statusHistory) ? order.statusHistory : [];
 
-    order.paymentStatus = nextStatus;
-    order.paymentMeta = {
-      ...(order.paymentMeta || {}),
-      customerUpiId: String(customerUpiId || order.paymentMeta?.customerUpiId || '').trim(),
-      paymentRef: String(paymentRef || order.paymentMeta?.paymentRef || '').trim(),
-      submittedAt: new Date(),
-    };
+      // 1. Switch UPI order to Cash on Delivery (Pay Later -> COD)
+      if (normalizedMethod === 'COD') {
+        const codStatus = String(paymentStatus || status || 'Pending (COD)').trim();
 
-    order.statusHistory.push({
-      status: order.status,
-      by: order.customerSnapshot?.name || 'Customer',
-      note: paymentRef
-        ? `UPI payment submitted (Ref: ${paymentRef})`
-        : 'Customer submitted UPI payment confirmation',
-      at: new Date(),
-    });
+        order.paymentMethod = 'COD';
+        order.paymentStatus = codStatus;
+        order.paymentMeta = {
+          ...(order.paymentMeta || {}),
+          switchedToCodAt: new Date(),
+        };
+        order.statusHistory.push({
+          status: order.status,
+          by: actorName,
+          note: 'Switched from UPI to Cash on Delivery (Pay Later)',
+          at: new Date(),
+        });
 
-    await order.save();
+        await order.save();
 
-    if (typeof Payment !== 'undefined' && Payment) {
+        await Payment.findOneAndUpdate(
+          { orderId: order._id },
+          {
+            $set: {
+              method: 'COD',
+              status: 'Pending',
+            },
+            $setOnInsert: {
+              orderNumber: order.orderNumber,
+              amount: order.totalAmount,
+            },
+          },
+          { upsert: true, new: true }
+        );
+
+        const freshOrder = await Order.findById(order._id).lean();
+        emitScopedOrderUpdate(socketIo, freshOrder || order, 'order:updated');
+
+        return res.json({ success: true, order: freshOrder || order });
+      }
+
+      // 2. Normal UPI payment submission / admin verification
+      const requestedStatus = String(paymentStatus || status || 'Pending Verification').trim();
+      const authHeader = String(req.headers.authorization || '');
+      let isAdminActor = false;
+      if (authHeader.startsWith('Bearer ')) {
+        try {
+          jwt.verify(authHeader.slice(7).trim(), JWT_SECRET);
+          isAdminActor = true;
+        } catch {
+          isAdminActor = false;
+        }
+      }
+
+      if (['Paid', 'Failed'].includes(requestedStatus) && !isAdminActor) {
+        return res.status(403).json({
+          success: false,
+          message: 'Only authorized kitchen/admin staff can verify or fail payment.',
+        });
+      }
+
+      const allowedStatuses = ['Pending', 'Pending Verification', 'Paid', 'Failed'];
+      const nextStatus = allowedStatuses.includes(requestedStatus)
+        ? requestedStatus
+        : 'Pending Verification';
+
+      const cleanRef = String(paymentRef || order.paymentMeta?.paymentRef || '').trim();
+      const cleanUpi = String(
+        customerUpiId || upiIdValue || order.paymentMeta?.customerUpiId || ''
+      ).trim();
+
+      order.paymentMethod = order.paymentMethod || 'UPI';
+      order.paymentStatus = nextStatus;
+      order.paymentMeta = {
+        ...(order.paymentMeta || {}),
+        customerUpiId: cleanUpi,
+        paymentRef: cleanRef,
+        submittedAt: new Date(),
+      };
+
+      order.statusHistory.push({
+        status: order.status,
+        by: isAdminActor ? 'Admin' : actorName,
+        note:
+          nextStatus === 'Paid'
+            ? `Payment verified by Admin${cleanRef ? ` (Ref: ${cleanRef})` : ''}`
+            : cleanRef
+            ? `UPI payment submitted (Ref: ${cleanRef})`
+            : 'Customer submitted UPI payment confirmation',
+        at: new Date(),
+      });
+
+      await order.save();
+
       await Payment.findOneAndUpdate(
         { orderId: order._id },
         {
           $set: {
+            method: order.paymentMethod || 'UPI',
             status: nextStatus,
-            referenceId: String(paymentRef || customerUpiId || '').trim(),
-            updatedAt: new Date(),
+            referenceId: cleanRef || cleanUpi,
           },
-        }
+          $setOnInsert: {
+            orderNumber: order.orderNumber,
+            amount: order.totalAmount,
+          },
+        },
+        { upsert: true, new: true }
       );
-    }
 
-    const freshOrder = await Order.findById(order._id).lean();
-    if (typeof io !== 'undefined' && io) {
-      io.emit('order:updated', freshOrder);
-    }
+      const freshOrder = await Order.findById(order._id).lean();
+      emitScopedOrderUpdate(socketIo, freshOrder || order, 'order:updated');
 
-    return res.json({ success: true, order: freshOrder });
-  } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
-  }
-});
+      return res.json({ success: true, order: freshOrder || order });
+    } catch (err) {
+      return res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
   // ==================== MENU & CATEGORIES ====================
   router.get('/menu', async (req, res) => {
     try {
@@ -693,8 +1342,11 @@ router.patch('/orders/:id/payment', async (req, res) => {
 
   router.post('/menu/categories', requireAuth, async (req, res) => {
     try {
-      const cat = await Category.create({ name: req.body.name, description: req.body.description || '' });
-      io.emit('menu:updated');
+      const cat = await Category.create({
+        name: req.body.name,
+        description: req.body.description || '',
+      });
+      io?.emit('menu:updated');
       return res.status(201).json({ success: true, category: cat });
     } catch (err) {
       return res.status(400).json({ success: false, message: err.message });
@@ -704,7 +1356,7 @@ router.patch('/orders/:id/payment', async (req, res) => {
   router.post('/menu/products', requireAuth, async (req, res) => {
     try {
       const prod = await Product.create(req.body);
-      io.emit('menu:updated');
+      io?.emit('menu:updated');
       return res.status(201).json({ success: true, product: prod });
     } catch (err) {
       return res.status(400).json({ success: false, message: err.message });
@@ -713,7 +1365,11 @@ router.patch('/orders/:id/payment', async (req, res) => {
 
   router.patch('/menu/products/:id', requireAuth, async (req, res) => {
     try {
-      const prod = await Product.findByIdAndUpdate(req.params.id, { $set: req.body }, { new: true });
+      const prod = await Product.findByIdAndUpdate(
+        req.params.id,
+        { $set: req.body },
+        { new: true }
+      );
       if (prod && prod.inStock === false) {
         await pushNotification(io, {
           type: 'menu',
@@ -722,7 +1378,7 @@ router.patch('/orders/:id/payment', async (req, res) => {
           message: `${prod.name} is marked Out of Stock.`,
         });
       }
-      io.emit('menu:updated');
+      io?.emit('menu:updated');
       return res.json({ success: true, product: prod });
     } catch (err) {
       return res.status(400).json({ success: false, message: err.message });
@@ -732,7 +1388,7 @@ router.patch('/orders/:id/payment', async (req, res) => {
   router.delete('/menu/products/:id', requireAuth, async (req, res) => {
     try {
       await Product.findByIdAndDelete(req.params.id);
-      io.emit('menu:updated');
+      io?.emit('menu:updated');
       return res.json({ success: true });
     } catch (err) {
       return res.status(500).json({ success: false, message: err.message });
@@ -743,13 +1399,16 @@ router.patch('/orders/:id/payment', async (req, res) => {
     try {
       const { category, percentChange } = req.body || {};
       const factor = 1 + Number(percentChange || 0) / 100;
+      if (!Number.isFinite(factor) || factor <= 0) {
+        return res.status(400).json({ success: false, message: 'Invalid percentChange value.' });
+      }
       const filter = category && category !== 'All' ? { category } : {};
       const items = await Product.find(filter);
       for (const item of items) {
         item.price = Math.max(1, Math.round(Number(item.price || 0) * factor));
         await item.save();
       }
-      io.emit('menu:updated');
+      io?.emit('menu:updated');
       return res.json({ success: true, updatedCount: items.length });
     } catch (err) {
       return res.status(500).json({ success: false, message: err.message });
@@ -970,7 +1629,15 @@ router.patch('/orders/:id/payment', async (req, res) => {
         Expense.find(expenseFilter).sort({ createdAt: -1 }).lean(),
       ]);
 
-      const grossSales = validOrders.reduce((s, o) => s + Number(o.totalAmount || 0), 0);
+      const grossSales = validOrders.reduce(
+        (s, o) =>
+          s +
+          Number(o.subtotal || 0) +
+          Number(o.deliveryFee || 0) +
+          Number(o.taxAmount || 0) +
+          Number(o.tipAmount || 0),
+        0
+      );
       const discounts = validOrders.reduce((s, o) => s + Number(o.discountAmount || 0), 0);
       const refunds = validOrders.reduce((s, o) => s + Number(o.refundAmount || 0), 0);
       const netSales = Math.max(0, grossSales - discounts - refunds);
@@ -978,7 +1645,11 @@ router.patch('/orders/:id/payment', async (req, res) => {
       const platformCommissions = validOrders
         .filter((o) => ['Zomato', 'Swiggy'].includes(o.source))
         .reduce(
-          (s, o) => s + Math.round((Number(o.totalAmount || 0) * (Number(settings.platformCommissionPct) || 18)) / 100),
+          (s, o) =>
+            s +
+            Math.round(
+              (Number(o.totalAmount || 0) * (Number(settings.platformCommissionPct) || 18)) / 100
+            ),
           0
         );
 
@@ -999,6 +1670,29 @@ router.patch('/orders/:id/payment', async (req, res) => {
     }
   });
 
+  const createExpenseHandler = async (req, res) => {
+    try {
+      const expense = await Expense.create(req.body);
+      return res.status(201).json({ success: true, expense });
+    } catch (err) {
+      return res.status(400).json({ success: false, message: err.message });
+    }
+  };
+
+  const deleteExpenseHandler = async (req, res) => {
+    try {
+      await Expense.findByIdAndDelete(req.params.id);
+      return res.json({ success: true });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  };
+
+  router.post('/expenses', requireAuth, createExpenseHandler);
+  router.post('/finance/expenses', requireAuth, createExpenseHandler);
+  router.delete('/expenses/:id', requireAuth, deleteExpenseHandler);
+  router.delete('/finance/expenses/:id', requireAuth, deleteExpenseHandler);
+
   router.get('/reports', requireAuth, async (req, res) => {
     try {
       const { range, startDate, endDate } = req.query || {};
@@ -1014,7 +1708,13 @@ router.patch('/orders/:id/payment', async (req, res) => {
           const qty = Number(it.qty || 1);
           const rev = Number(it.price || 0) * qty;
           const cost = Number(it.foodCost || 0) * qty;
-          const prev = map.get(it.name) || { name: it.name, qty: 0, revenue: 0, foodCost: 0, profit: 0 };
+          const prev = map.get(it.name) || {
+            name: it.name,
+            qty: 0,
+            revenue: 0,
+            foodCost: 0,
+            profit: 0,
+          };
           prev.qty += qty;
           prev.revenue += rev;
           prev.foodCost += cost;
@@ -1051,10 +1751,14 @@ router.patch('/orders/:id/payment', async (req, res) => {
       const nonCancelled = orders.filter((o) => !['Cancelled', 'Rejected'].includes(o.status));
       const todayRevenue = nonCancelled.reduce((s, o) => s + Number(o.totalAmount || 0), 0);
       const totalOrders = orders.length;
-      const pendingOrders = orders.filter((o) => ['New', 'Accepted', 'Confirmed'].includes(o.status)).length;
+      const pendingOrders = orders.filter((o) =>
+        ['New', 'Placed', 'Pending', 'Scheduled', 'Accepted', 'Confirmed'].includes(o.status)
+      ).length;
       const preparingOrders = orders.filter((o) => o.status === 'Preparing').length;
       const completedOrders = orders.filter((o) => o.status === 'Delivered').length;
-      const cancelledOrders = orders.filter((o) => ['Cancelled', 'Rejected'].includes(o.status)).length;
+      const cancelledOrders = orders.filter((o) =>
+        ['Cancelled', 'Rejected'].includes(o.status)
+      ).length;
       const avgOrderValue = nonCancelled.length > 0 ? todayRevenue / nonCancelled.length : 0;
 
       const totalExpenses = expenses.reduce((s, e) => s + Number(e.amount || 0), 0);
@@ -1110,7 +1814,9 @@ router.patch('/orders/:id/payment', async (req, res) => {
           repeatCustomers,
         },
         hourlyPerformance: hourBuckets,
-        topItems: Array.from(itemMap.values()).sort((a, b) => b.revenue - a.revenue).slice(0, 5),
+        topItems: Array.from(itemMap.values())
+          .sort((a, b) => b.revenue - a.revenue)
+          .slice(0, 5),
         lowStockAlerts,
         nightOpsSummary: {
           nightRevenue,
@@ -1118,10 +1824,18 @@ router.patch('/orders/:id/payment', async (req, res) => {
           window: `${settings.nightOps?.startTime || '20:00'}–${settings.nightOps?.endTime || '05:00'}`,
         },
         kitchenPerformance: {
-          avgPrepMins: settings.nightOps?.rushHourBufferMins ? 15 + Number(settings.nightOps.rushHourBufferMins) : 16,
+          avgPrepMins: settings.nightOps?.rushHourBufferMins
+            ? 15 + Number(settings.nightOps.rushHourBufferMins)
+            : 16,
           onTimeRate:
             totalOrders > 0
-              ? Math.min(99, Math.max(75, Math.round((completedOrders / Math.max(1, totalOrders - cancelledOrders)) * 100)))
+              ? Math.min(
+                  99,
+                  Math.max(
+                    75,
+                    Math.round((completedOrders / Math.max(1, totalOrders - cancelledOrders)) * 100)
+                  )
+                )
               : 95,
         },
       });
@@ -1130,8 +1844,84 @@ router.patch('/orders/:id/payment', async (req, res) => {
     }
   });
 
-  // Integrations (explicitly never fakes external POS sync without credentials)
+  // ==================== INTEGRATIONS & NOTIFICATIONS ====================
+  router.get('/integrations', requireAuth, async (req, res) => {
+    try {
+      const integrations = await IntegrationConfig.find().lean();
+      return res.json({ success: true, integrations });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  router.patch('/integrations/:key', requireAuth, async (req, res) => {
+    try {
+      const integ = await IntegrationConfig.findOneAndUpdate(
+        { key: req.params.key },
+        { $set: req.body },
+        { new: true }
+      );
+      return res.json({ success: true, integration: integ });
+    } catch (err) {
+      return res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
+  router.post('/integrations/:key/sync', requireAuth, async (req, res) => {
+    try {
+      const integ = await IntegrationConfig.findOne({ key: req.params.key });
+      if (!integ || !integ.apiConfigured) {
+        return res.status(400).json({
+          success: false,
+          message: 'API credentials not configured yet.',
+        });
+      }
+      integ.lastSyncAt = new Date();
+      integ.lastError = '';
+      await integ.save();
+      return res.json({ success: true, integration: integ });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  router.get('/notifications', requireAuth, async (req, res) => {
+    try {
+      const notifications = await Notification.find().sort({ createdAt: -1 }).limit(60).lean();
+      return res.json({ success: true, notifications });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  router.patch('/notifications/:id/read', requireAuth, async (req, res) => {
+    try {
+      const notif = await Notification.findByIdAndUpdate(
+        req.params.id,
+        { $set: { read: true } },
+        { new: true }
+      );
+      return res.json({ success: true, notification: notif });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  router.patch('/notifications/read-all', requireAuth, async (req, res) => {
+    try {
+      await Notification.updateMany({ read: false }, { $set: { read: true } });
+      return res.json({ success: true });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
   return router;
 }
 
 module.exports = createRouter;
+module.exports.createRouter = createRouter;
+module.exports.createOrderRoutes = createRouter;
+module.exports.startAutoCancelJob = startAutoCancelJob;
+module.exports.runAutoCancelSweep = runAutoCancelSweep;
+module.exports.emitScopedOrderUpdate = emitScopedOrderUpdate;
