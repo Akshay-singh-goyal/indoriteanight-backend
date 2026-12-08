@@ -44,6 +44,10 @@ const StoryFeedbackSchema = new mongoose.Schema(
     mediaDuration: { type: Number, default: 0, min: 0, max: 30 },
     caption: { type: String, default: '', trim: true },
     bgColor: { type: String, default: '#18181b', trim: true },
+    mediaFit: { type: String, enum: ['contain', 'cover'], default: 'contain' },
+    mediaZoom: { type: Number, default: 1 },
+    mediaOffsetX: { type: Number, default: 0 },
+    mediaOffsetY: { type: Number, default: 0 },
     status: {
       type: String,
       enum: ['Pending', 'Approved', 'Rejected'],
