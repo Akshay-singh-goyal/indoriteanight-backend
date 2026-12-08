@@ -70,7 +70,7 @@ function sanitizeCouponItemRules(rawRules) {
     )
     .map((r) => ({
       ...(r.productId && mongoose.Types.ObjectId.isValid(String(r.productId))
-        ? { productId: r.productId }
+        ? { productId: String(r.productId).trim() }
         : {}),
       sku: String(r.sku || '').trim().toUpperCase(),
       productName: String(r.productName || r.sku || '').trim(),
@@ -91,12 +91,26 @@ async function calculateCouponDiscount(coupon, subtotal, cartItems = [], Product
       .map((i) => i?.productId?._id || i?.productId || i?._id || i?.id)
       .filter((id) => mongoose.Types.ObjectId.isValid(String(id || '')));
 
-    const dbProducts =
-      validIds.length > 0 && ProductModel
-        ? await ProductModel.find({ _id: { $in: validIds } }).select('sku name price').lean()
-        : [];
+    const itemNames = (cartItems || [])
+      .map((i) => String(i?.name || '').trim())
+      .filter(Boolean);
 
-    const prodMap = new Map(dbProducts.map((p) => [String(p._id), p]));
+    let dbProducts = [];
+    if (ProductModel && (validIds.length > 0 || itemNames.length > 0)) {
+      const orQuery = [];
+      if (validIds.length > 0) orQuery.push({ _id: { $in: validIds } });
+      if (itemNames.length > 0) orQuery.push({ name: { $in: itemNames } });
+      dbProducts = await ProductModel.find({ $or: orQuery })
+        .select('sku name price')
+        .lean();
+    }
+
+    const prodById = new Map();
+    const prodByName = new Map();
+    for (const p of dbProducts) {
+      if (p._id) prodById.set(String(p._id), p);
+      if (p.name) prodByName.set(String(p.name).trim().toLowerCase(), p);
+    }
 
     let totalDisc = 0;
     const breakdown = [];
@@ -104,20 +118,22 @@ async function calculateCouponDiscount(coupon, subtotal, cartItems = [], Product
     for (const item of cartItems || []) {
       const itemPid = String(
         item?.productId?._id || item?.productId || item?._id || item?.id || ''
-      );
-      const dbProd = prodMap.get(itemPid);
+      ).trim();
+      const rawName = String(item?.name || '').trim();
+      const dbProd = prodById.get(itemPid) || prodByName.get(rawName.toLowerCase());
 
       const itemSku = String(item?.sku || dbProd?.sku || '')
         .trim()
         .toUpperCase();
-      const itemName = String(item?.name || dbProd?.name || '')
+      const itemName = String(rawName || dbProd?.name || '')
         .trim()
         .toLowerCase();
 
+      // Sirf eligible items match honge; cart me bina-discount wale items quietly skip honge
       const matchedRule = rules.find(
         (r) =>
           (r.sku && itemSku && String(r.sku).trim().toUpperCase() === itemSku) ||
-          (r.productId && itemPid && String(r.productId) === itemPid) ||
+          (r.productId && itemPid && String(r.productId).trim() === itemPid) ||
           (r.productName &&
             itemName &&
             String(r.productName).trim().toLowerCase() === itemName)
@@ -125,7 +141,10 @@ async function calculateCouponDiscount(coupon, subtotal, cartItems = [], Product
       if (!matchedRule) continue;
 
       const qty = Math.max(1, Number(item?.qty ?? item?.quantity ?? 1) || 1);
-      const unitPrice = Math.max(0, Number(item?.price ?? dbProd?.price ?? 0) || 0);
+      const unitPrice = Math.max(
+        0,
+        Number(item?.unitPrice ?? item?.price ?? dbProd?.price ?? 0) || 0
+      );
       const lineTotal = unitPrice * qty;
 
       let itemDisc =
@@ -137,7 +156,7 @@ async function calculateCouponDiscount(coupon, subtotal, cartItems = [], Product
       if (itemDisc > 0) {
         totalDisc += itemDisc;
         breakdown.push({
-          name: item?.name || matchedRule.productName || dbProd?.name || 'Item',
+          name: rawName || matchedRule.productName || dbProd?.name || 'Item',
           sku: itemSku,
           qty,
           discount: itemDisc,
@@ -507,6 +526,10 @@ function createRouter(io) {
       const cleanCode = String(code || '').trim().toUpperCase();
       const cleanPhone = normalizeTenDigitPhone(phone);
 
+      if (!cleanCode) {
+        return res.status(400).json({ success: false, message: 'Please enter a coupon code.' });
+      }
+
       const coupon = await Coupon.findOne({ code: cleanCode, isActive: true });
       if (!coupon) {
         return res
@@ -520,7 +543,9 @@ function createRouter(io) {
       const computedItemsSubtotal = Array.isArray(items)
         ? items.reduce(
             (sum, i) =>
-              sum + Math.max(0, Number(i?.price || 0)) * Math.max(1, Number(i?.qty ?? i?.quantity ?? 1) || 1),
+              sum +
+              Math.max(0, Number(i?.unitPrice ?? i?.price ?? 0)) *
+                Math.max(1, Number(i?.qty ?? i?.quantity ?? 1) || 1),
             0
           )
         : 0;
@@ -635,23 +660,36 @@ function createRouter(io) {
       }
 
       const coupon = await Coupon.create({
-        ...body,
         code: cleanCode,
         discountType,
-        discountValue: discountType === 'ITEM_WISE' ? 0 : Number(body.discountValue) || 0,
+        discountValue: discountType === 'ITEM_WISE' ? 0 : Math.max(0, Number(body.discountValue) || 0),
         applyPerUnit: body.applyPerUnit !== false,
         itemRules,
+        minOrderValue: Math.max(0, Number(body.minOrderValue) || 0),
+        maxDiscount: Math.max(0, Number(body.maxDiscount) || 0),
+        firstOrderOnly: Boolean(body.firstOrderOnly),
         oneTimePerUser: body.oneTimePerUser !== false,
+        perUserLimit:
+          body.oneTimePerUser !== false ? 1 : Math.max(0, Number(body.perUserLimit) || 0),
+        usageLimit: Math.max(1, Number(body.usageLimit) || 100),
+        expiryDate: body.expiryDate ? new Date(body.expiryDate) : null,
+        isActive: body.isActive !== undefined ? Boolean(body.isActive) : true,
         termsAndConditions: String(body.termsAndConditions || '').trim(),
       });
       return res.status(201).json({ success: true, coupon });
     } catch (err) {
+      if (err?.code === 11000) {
+        return res.status(400).json({ success: false, message: 'Coupon code already exists.' });
+      }
       return res.status(400).json({ success: false, message: err.message });
     }
   });
 
   router.patch('/coupons/:id', requireAuth, async (req, res) => {
     try {
+      if (!mongoose.Types.ObjectId.isValid(String(req.params.id || ''))) {
+        return res.status(400).json({ success: false, message: 'Invalid coupon ID.' });
+      }
       const updates = { ...(req.body || {}) };
       if (updates.code) updates.code = String(updates.code).trim().toUpperCase();
       if (updates.discountType) {
@@ -676,6 +714,9 @@ function createRouter(io) {
 
   router.delete('/coupons/:id', requireAuth, async (req, res) => {
     try {
+      if (!mongoose.Types.ObjectId.isValid(String(req.params.id || ''))) {
+        return res.status(400).json({ success: false, message: 'Invalid coupon ID.' });
+      }
       await Coupon.findByIdAndDelete(req.params.id);
       return res.json({ success: true });
     } catch (err) {
@@ -799,7 +840,7 @@ function createRouter(io) {
             sku: String(it?.sku || prodDoc?.sku || '').trim().toUpperCase(),
             name: String(it?.name || prodDoc?.name || '').trim(),
             qty: Math.max(1, Math.floor(Number(it?.qty ?? it?.quantity ?? 1) || 1)),
-            price: Math.max(0, Number(it?.price ?? prodDoc?.price ?? 0) || 0),
+            price: Math.max(0, Number(it?.unitPrice ?? it?.price ?? prodDoc?.price ?? 0) || 0),
             foodCost: Number(prodDoc?.foodCost || 0) || Math.max(0, Number(it?.foodCost) || 0),
             variant: String(it?.variant || '').trim(),
             addOns: Array.isArray(it?.addOns) ? it.addOns : [],
@@ -817,11 +858,12 @@ function createRouter(io) {
 
       // 1. Merge into existing bill if kitchen has not accepted yet
       if (body.appendToOrderId || body.appendToOrderNumber) {
-        const existingOrder = await Order.findOne(
-          body.appendToOrderId
+        const mergeFilter =
+          body.appendToOrderId && mongoose.Types.ObjectId.isValid(String(body.appendToOrderId))
             ? { _id: body.appendToOrderId }
-            : { orderNumber: body.appendToOrderNumber }
-        );
+            : { orderNumber: String(body.appendToOrderNumber || '').trim() };
+
+        const existingOrder = await Order.findOne(mergeFilter);
         if (!existingOrder) {
           return res.status(404).json({ success: false, message: 'Existing bill not found.' });
         }

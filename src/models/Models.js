@@ -377,10 +377,14 @@ const AttendanceSchema = new Schema(
 
 const CouponItemRuleSchema = new Schema(
   {
-    productId: { type: Schema.Types.ObjectId, ref: 'Product' },
-    sku: { type: String, trim: true, uppercase: true, default: '' },
-    productName: { type: String, trim: true, default: '' },
-    discountType: { type: String, enum: ['FLAT', 'PERCENTAGE'], default: 'FLAT' },
+    productId: { type: String, default: '', trim: true },
+    sku: { type: String, default: '', trim: true, uppercase: true },
+    productName: { type: String, default: '', trim: true },
+    discountType: {
+      type: String,
+      enum: ['FLAT', 'PERCENTAGE'],
+      default: 'FLAT',
+    },
     discountValue: { type: Number, default: 0, min: 0 },
   },
   { _id: false }
@@ -391,22 +395,23 @@ const CouponSchema = new Schema(
     code: { type: String, required: true, unique: true, uppercase: true, trim: true },
     discountType: {
       type: String,
-      enum: ['PERCENTAGE', 'FLAT', 'BOGO', 'COMBO', 'ITEM_WISE'],
+      enum: ['PERCENTAGE', 'FLAT', 'ITEM_WISE', 'BOGO', 'COMBO'],
       default: 'PERCENTAGE',
     },
     discountValue: { type: Number, default: 0, min: 0 },
     applyPerUnit: { type: Boolean, default: true },
     itemRules: { type: [CouponItemRuleSchema], default: [] },
     minOrderValue: { type: Number, default: 0, min: 0 },
-    maxDiscount: { type: Number, default: 500, min: 0 },
+    maxDiscount: { type: Number, default: 0, min: 0 },
     firstOrderOnly: { type: Boolean, default: false },
-    usageLimit: { type: Number, default: 1000, min: 1 },
-    usedCount: { type: Number, default: 0, min: 0 },
-    termsAndConditions: { type: String, default: '' },
     oneTimePerUser: { type: Boolean, default: true },
+    perUserLimit: { type: Number, default: 1, min: 1 },
+    usageLimit: { type: Number, default: 100, min: 1 },
+    usedCount: { type: Number, default: 0, min: 0 },
     usedByPhones: { type: [String], default: [] },
-    expiryDate: Date,
+    expiryDate: { type: Date, default: null },
     isActive: { type: Boolean, default: true },
+    termsAndConditions: { type: String, default: '' },
   },
   { timestamps: true }
 );
