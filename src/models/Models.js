@@ -267,6 +267,12 @@ const OrderSchema = new Schema(
 
     cookingInstructions: { type: String, default: '' },
     cancellationReason: { type: String, default: '' },
+    cancelledBy: {
+      type: String,
+      enum: ['', 'Customer', 'Admin', 'System'],
+      default: '',
+    },
+    cancelledAt: { type: Date, default: null },
     paymentMethod: { type: String, default: 'COD' },
     paymentStatus: { type: String, default: 'Pending' },
     paymentMeta: { type: Schema.Types.Mixed, default: {} },
@@ -473,7 +479,9 @@ const KitchenSettingsSchema = new Schema(
     operatingHoursText: { type: String, default: '10:30 PM – 03:30 AM' },
     isKitchenOpen: { type: Boolean, default: true },
     isOpen: { type: Boolean, default: true },
+    isClosed: { type: Boolean, default: false },
     temporaryPause: { type: Boolean, default: false },
+    pauseReason: { type: String, default: '' },
     closedMessage: {
       type: String,
       default: 'Kitchen is currently closed. You can schedule an order for opening hours.',

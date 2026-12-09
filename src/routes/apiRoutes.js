@@ -23,6 +23,7 @@ const {
   ActivityLog,
   IntegrationConfig,
   KitchenSettings,
+  StoreSettings,
 } = require('../models/Models');
 const { requireAuth, authorizeRoles, JWT_SECRET } = require('../middleware/auth');
 const {
@@ -57,6 +58,90 @@ function normalizeTenDigitPhone(phone = '') {
 
 function escapeRegex(value = '') {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeStoreSettingsResponse(doc) {
+  if (!doc) return doc;
+  const plain = doc.toObject ? doc.toObject() : { ...doc };
+  const temporaryPause = Boolean(plain.temporaryPause);
+  const rawClosed =
+    plain.isClosed === true ||
+    plain.isKitchenOpen === false ||
+    plain.isOpen === false;
+  const effectiveOpen = !rawClosed && !temporaryPause;
+
+  return {
+    ...plain,
+    isOpen: !rawClosed,
+    isKitchenOpen: !rawClosed,
+    isClosed: rawClosed,
+    temporaryPause,
+    pauseReason: temporaryPause ? String(plain.pauseReason || '').trim() : '',
+    effectiveIsOpen: effectiveOpen,
+  };
+}
+
+async function findOrderByIdOrNumber(identifier) {
+  const raw = String(identifier || '').trim();
+  if (!raw) return null;
+  if (mongoose.Types.ObjectId.isValid(raw)) {
+    const byId = await Order.findById(raw);
+    if (byId) return byId;
+  }
+  return Order.findOne({ orderNumber: new RegExp(`^${escapeRegex(raw)}$`, 'i') });
+}
+
+async function releaseCouponUsage(order) {
+  try {
+    if (!order?.couponCode) return;
+    const cleanCode = String(order.couponCode).trim().toUpperCase();
+    if (!cleanCode) return;
+
+    const cleanPhone = normalizeTenDigitPhone(
+      order.customerPhone || order.customerSnapshot?.phone || ''
+    );
+    const coupon = await Coupon.findOne({ code: cleanCode });
+    if (!coupon) return;
+
+    if (Number(coupon.usedCount || 0) > 0) {
+      coupon.usedCount = Math.max(0, Number(coupon.usedCount || 0) - 1);
+    }
+    if (cleanPhone && Array.isArray(coupon.usedByPhones)) {
+      coupon.usedByPhones = coupon.usedByPhones.filter((p) => p !== cleanPhone);
+    }
+    await coupon.save();
+  } catch (err) {
+    console.error('Release coupon usage error:', err.message);
+  }
+}
+
+async function rollbackCustomerStatsOnCancel(order) {
+  try {
+    const cleanPhone = normalizeTenDigitPhone(
+      order?.customerPhone || order?.customerSnapshot?.phone || ''
+    );
+    const rawPhone = String(order?.customerPhone || order?.customerSnapshot?.phone || '').trim();
+    if (!cleanPhone && !rawPhone) return;
+
+    const customer = await Customer.findOne({
+      $or: [
+        ...(cleanPhone ? [{ phone: cleanPhone }, { phone: new RegExp(`${cleanPhone}$`) }] : []),
+        ...(rawPhone ? [{ phone: rawPhone }] : []),
+      ],
+    });
+    if (!customer) return;
+
+    const orderAmt = Math.max(0, Number(order.totalAmount || 0));
+    customer.ordersCount = Math.max(0, Number(customer.ordersCount || 0) - 1);
+    customer.totalSpent = Math.max(0, Number(customer.totalSpent || 0) - orderAmt);
+    customer.loyaltyPoints = Math.max(
+      0,
+      Number(customer.loyaltyPoints || 0) - Math.floor(orderAmt / 20)
+    );
+    await customer.save();
+  } catch (err) {
+    console.error('Rollback customer stats error:', err.message);
+  }
 }
 
 function sanitizeCouponItemRules(rawRules) {
@@ -230,6 +315,8 @@ async function runAutoCancelSweep(io) {
       order.autoCancelled = true;
       order.autoCancelReason = 'Order not accepted by kitchen within SLA window';
       order.cancellationReason = order.cancellationReason || order.autoCancelReason;
+      order.cancelledBy = 'System';
+      order.cancelledAt = now;
       order.statusHistory = Array.isArray(order.statusHistory) ? order.statusHistory : [];
       order.statusHistory.push({
         status: 'Cancelled',
@@ -238,6 +325,11 @@ async function runAutoCancelSweep(io) {
         at: now,
       });
       await order.save();
+
+      await Promise.all([
+        releaseCouponUsage(order),
+        rollbackCustomerStatsOnCancel(order),
+      ]);
 
       const freshOrder = await Order.findById(order._id).lean();
       emitScopedOrderUpdate(io, freshOrder || order, 'order:updated');
@@ -413,6 +505,10 @@ function createRouter(io) {
         });
       }
 
+      if (!mongoose.Types.ObjectId.isValid(String(req.params.id || ''))) {
+        return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+      }
+
       const targetUser = await User.findById(req.params.id);
       if (!targetUser) {
         return res.status(404).json({ success: false, message: 'User not found' });
@@ -463,7 +559,12 @@ function createRouter(io) {
         Category.find({ isActive: true }).sort({ name: 1 }).lean(),
         Product.find({}).sort({ createdAt: -1 }).lean(),
       ]);
-      return res.json({ success: true, settings, categories, products });
+      return res.json({
+        success: true,
+        settings: normalizeStoreSettingsResponse(settings),
+        categories,
+        products,
+      });
     } catch (err) {
       return res.status(500).json({ success: false, message: err.message });
     }
@@ -473,50 +574,114 @@ function createRouter(io) {
   router.get('/store/settings', async (req, res) => {
     try {
       const settings = await getOrCreateSettings();
-      return res.json({ success: true, settings });
+      return res.json({
+        success: true,
+        settings: normalizeStoreSettingsResponse(settings),
+      });
     } catch (err) {
       return res.status(500).json({ success: false, message: err.message });
     }
   });
 
+  const handleUpdateStoreSettings = async (req, res) => {
+    try {
+      const current = await getOrCreateSettings();
+      const { _id, singletonKey, ...restBody } = req.body || {};
+
+      const nextNightOps = restBody.nightOps
+        ? {
+            ...(current.nightOps?.toObject ? current.nightOps.toObject() : current.nightOps || {}),
+            ...restBody.nightOps,
+          }
+        : current.nightOps;
+
+      const hasOpenKey =
+        restBody.isKitchenOpen !== undefined ||
+        restBody.isOpen !== undefined ||
+        restBody.isClosed !== undefined;
+
+      const currentOpen = !(
+        current.isClosed === true ||
+        current.isOpen === false ||
+        current.isKitchenOpen === false
+      );
+
+      const resolvedOpen =
+        restBody.isKitchenOpen !== undefined
+          ? Boolean(restBody.isKitchenOpen)
+          : restBody.isOpen !== undefined
+          ? Boolean(restBody.isOpen)
+          : restBody.isClosed !== undefined
+          ? !Boolean(restBody.isClosed)
+          : currentOpen;
+
+      const nextTemporaryPause =
+        restBody.temporaryPause !== undefined
+          ? Boolean(restBody.temporaryPause)
+          : hasOpenKey && resolvedOpen
+          ? false
+          : Boolean(current.temporaryPause);
+
+      const nextPauseReason =
+        restBody.pauseReason !== undefined
+          ? String(restBody.pauseReason || '').trim()
+          : nextTemporaryPause
+          ? String(current.pauseReason || '')
+          : '';
+
+      const ModelToUse = KitchenSettings || StoreSettings || current.constructor;
+      const filter = current?._id ? { _id: current._id } : { singletonKey: 'MAIN_KITCHEN' };
+
+      const updated = await ModelToUse.findOneAndUpdate(
+        filter,
+        {
+          $set: {
+            ...restBody,
+            nightOps: nextNightOps,
+            isOpen: resolvedOpen,
+            isKitchenOpen: resolvedOpen,
+            isClosed: !resolvedOpen,
+            temporaryPause: nextTemporaryPause,
+            pauseReason: nextPauseReason,
+          },
+        },
+        { new: true, runValidators: true }
+      );
+
+      const normalized = normalizeStoreSettingsResponse(updated);
+      const socketIo = req.app.get('io') || io;
+      socketIo?.emit('store:updated', normalized);
+      socketIo?.emit('store:settings_updated', normalized);
+
+      await logActivity(
+        req.user?.name || 'Admin',
+        req.user?.role || 'Staff',
+        'Update Store Settings',
+        `Kitchen ${normalized.effectiveIsOpen ? 'OPEN' : normalized.temporaryPause ? 'PAUSED' : 'CLOSED'}`
+      );
+      return res.json({ success: true, settings: normalized });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  };
+
   router.patch(
     '/store/settings',
     requireAuth,
     authorizeRoles('Super Admin', 'Owner', 'Manager', 'Kitchen Manager'),
-    async (req, res) => {
-      try {
-        const current = await getOrCreateSettings();
-        const { _id, singletonKey, ...restBody } = req.body || {};
-        const nextNightOps = restBody.nightOps
-          ? {
-              ...(current.nightOps?.toObject ? current.nightOps.toObject() : current.nightOps || {}),
-              ...restBody.nightOps,
-            }
-          : current.nightOps;
-
-        const ModelToUse = KitchenSettings || current.constructor;
-        const filter = current?._id ? { _id: current._id } : { singletonKey: 'MAIN_KITCHEN' };
-
-        const updated = await ModelToUse.findOneAndUpdate(
-          filter,
-          { $set: { ...restBody, nightOps: nextNightOps } },
-          { new: true, runValidators: true }
-        );
-
-        const socketIo = req.app.get('io') || io;
-        socketIo?.emit('store:updated', updated);
-        socketIo?.emit('store:settings_updated', updated);
-        await logActivity(
-          req.user.name,
-          req.user.role,
-          'Update Store Settings',
-          'Updated kitchen & night ops rules'
-        );
-        return res.json({ success: true, settings: updated });
-      } catch (err) {
-        return res.status(500).json({ success: false, message: err.message });
-      }
-    }
+    handleUpdateStoreSettings
+  );
+  router.patch(
+    '/store/status',
+    requireAuth,
+    authorizeRoles('Super Admin', 'Owner', 'Manager', 'Kitchen Manager'),
+    handleUpdateStoreSettings
+  );
+  router.patch(
+    '/storefront/status',
+    requireAuth,
+    authorizeRoles('Super Admin', 'Owner', 'Manager', 'Kitchen Manager'),
+    handleUpdateStoreSettings
   );
 
   // ==================== COUPON VALIDATION & CRUD ====================
@@ -874,6 +1039,7 @@ function createRouter(io) {
           });
         }
 
+        const prevTotal = Number(existingOrder.totalAmount || 0);
         existingOrder.items.push(...enrichedItems);
         const mergedSubtotal = existingOrder.items.reduce(
           (sum, i) => sum + Number(i.price || 0) * Number(i.qty || 1),
@@ -928,6 +1094,24 @@ function createRouter(io) {
           { upsert: true }
         );
 
+        const deltaTotal = mergedTotal - prevTotal;
+        if (deltaTotal > 0) {
+          const mergePhone = normalizeTenDigitPhone(
+            existingOrder.customerPhone || existingOrder.customerSnapshot?.phone || ''
+          );
+          if (mergePhone) {
+            await Customer.updateOne(
+              { phone: mergePhone },
+              {
+                $inc: {
+                  totalSpent: deltaTotal,
+                  loyaltyPoints: Math.floor(deltaTotal / 20),
+                },
+              }
+            );
+          }
+        }
+
         const freshMerged = await Order.findById(existingOrder._id).lean();
         emitScopedOrderUpdate(socketIo, freshMerged, 'order:updated');
         return res.status(200).json({ success: true, merged: true, order: freshMerged });
@@ -946,17 +1130,45 @@ function createRouter(io) {
       const validSchedule =
         Boolean(body.isScheduled) && scheduledDate && !Number.isNaN(scheduledDate.getTime());
 
-      const kitchenClosed =
-        settings.isKitchenOpen !== undefined
-          ? settings.isKitchenOpen === false
-          : settings.isOpen === false;
+      if (Boolean(body.isScheduled) && !validSchedule) {
+        return res.status(400).json({
+          success: false,
+          message: 'Scheduled order ke liye valid date aur time chunein.',
+        });
+      }
 
-      if (kitchenClosed && !validSchedule) {
+      if (validSchedule && scheduledDate.getTime() < Date.now() - 5 * 60 * 1000) {
+        return res.status(400).json({
+          success: false,
+          message: 'Scheduled time past me nahi ho sakta. Kripya aage ka time chunein.',
+        });
+      }
+
+      const kitchenClosed =
+        settings.temporaryPause === true ||
+        settings.isClosed === true ||
+        settings.isKitchenOpen === false ||
+        settings.isOpen === false;
+
+      // Admin/Staff POS entry (valid staff token + non-website source) allowed; storefront instant orders blocked when closed/paused
+      let isStaffRequest = false;
+      const authHeader = String(req.headers.authorization || '');
+      if (authHeader.startsWith('Bearer ')) {
+        try {
+          jwt.verify(authHeader.slice(7).trim(), JWT_SECRET);
+          isStaffRequest = true;
+        } catch {
+          isStaffRequest = false;
+        }
+      }
+
+      if (kitchenClosed && !validSchedule && (!isStaffRequest || source === 'Own Website')) {
         return res.status(400).json({
           success: false,
           message:
+            (settings.temporaryPause && settings.pauseReason) ||
             settings.closedMessage ||
-            'Kitchen is currently closed for instant orders. You can schedule an order.',
+            'Kitchen abhi closed / paused hai. Aap aage ke slot ke liye order schedule kar sakte hain.',
         });
       }
 
@@ -1191,7 +1403,7 @@ function createRouter(io) {
       await pushNotification(socketIo, {
         type: 'order',
         severity: 'info',
-        title: `New Order ${order.orderNumber}`,
+        title: `New ${validSchedule ? 'Scheduled ' : ''}Order ${order.orderNumber}`,
         message: `${order.source} • ₹${order.totalAmount} (${enrichedItems.length} item line(s))`,
       });
 
@@ -1213,14 +1425,103 @@ function createRouter(io) {
     }
   });
 
-  router.patch('/orders/:id/status', requireAuth, async (req, res) => {
+  // Customer self-cancel endpoint (pre-kitchen statuses only)
+  const handleCustomerOrderCancel = async (req, res) => {
     try {
-      const { status, etaMins, cancellationReason, updatedBy, by, note } = req.body || {};
-      const order = await Order.findById(req.params.id);
+      const order = await findOrderByIdOrNumber(req.params.id);
       if (!order) {
         return res.status(404).json({ success: false, message: 'Order not found.' });
       }
 
+      const body = req.body || {};
+      const reqPhone = normalizeTenDigitPhone(body.phone || body.customerPhone || '');
+      const orderPhone = normalizeTenDigitPhone(
+        order.customerPhone || order.customerSnapshot?.phone || ''
+      );
+
+      if (reqPhone && orderPhone && reqPhone !== orderPhone) {
+        return res.status(403).json({
+          success: false,
+          message: 'Phone number is order se match nahi karta.',
+        });
+      }
+
+      const currentStatusLower = String(order.status || '').trim().toLowerCase();
+      if (['cancelled', 'rejected', 'refunded'].includes(currentStatusLower)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Yeh order pehle hi cancel ho chuka hai.',
+        });
+      }
+
+      const customerCancellableStatuses = [
+        'new',
+        'placed',
+        'pending',
+        'scheduled',
+        'accepted',
+        'confirmed',
+      ];
+      if (!customerCancellableStatuses.includes(currentStatusLower)) {
+        return res.status(400).json({
+          success: false,
+          message:
+            'Kitchen me khana banna shuru ho chuka hai ya order nikal gaya hai, ab online cancel nahi ho sakta.',
+        });
+      }
+
+      const cancelReason =
+        String(body.reason || body.cancellationReason || '').trim() || 'Cancelled by customer';
+      const now = new Date();
+
+      order.status = 'Cancelled';
+      order.cancellationReason = cancelReason;
+      order.cancelledBy = 'Customer';
+      order.cancelledAt = now;
+      order.statusHistory = Array.isArray(order.statusHistory) ? order.statusHistory : [];
+      order.statusHistory.push({
+        status: 'Cancelled',
+        by: order.customerSnapshot?.name || 'Customer',
+        note: cancelReason,
+        at: now,
+      });
+
+      await order.save();
+
+      await Promise.all([
+        releaseCouponUsage(order),
+        rollbackCustomerStatsOnCancel(order),
+      ]);
+
+      const socketIo = req.app.get('io') || io;
+      const freshOrder = await Order.findById(order._id).lean();
+      emitScopedOrderUpdate(socketIo, freshOrder || order, 'order:updated');
+      await pushNotification(socketIo, {
+        type: 'order',
+        severity: 'warning',
+        title: `Customer Cancelled: ${order.orderNumber}`,
+        message: `${order.customerSnapshot?.name || 'Customer'} • ${cancelReason}`,
+      });
+
+      return res.json({ success: true, order: freshOrder || order });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  };
+
+  router.post('/orders/:id/cancel', handleCustomerOrderCancel);
+  router.patch('/orders/:id/cancel', handleCustomerOrderCancel);
+  router.post('/storefront/orders/:id/cancel', handleCustomerOrderCancel);
+
+  router.patch('/orders/:id/status', requireAuth, async (req, res) => {
+    try {
+      const { status, etaMins, cancellationReason, updatedBy, by, note } = req.body || {};
+      const order = await findOrderByIdOrNumber(req.params.id);
+      if (!order) {
+        return res.status(404).json({ success: false, message: 'Order not found.' });
+      }
+
+      const prevStatus = String(order.status || '').trim();
       const nextStatus = String(status || order.status).trim();
       const normalizedMethod = String(order.paymentMethod || '').trim().toUpperCase();
       const isCodOrCash = ['COD', 'CASH', 'CASH ON DELIVERY'].includes(normalizedMethod);
@@ -1248,11 +1549,27 @@ function createRouter(io) {
 
       order.status = nextStatus;
       order.etaMins = resolvedEtaMins;
+
+      const scheduledSlotMs =
+        order.isScheduled && order.scheduledFor
+          ? new Date(order.scheduledFor).getTime()
+          : NaN;
+      const isFutureScheduled =
+        Number.isFinite(scheduledSlotMs) && scheduledSlotMs > Date.now();
+
       if (etaMins !== undefined || !order.estimatedDeliveryAt) {
-        order.estimatedDeliveryAt = new Date(Date.now() + resolvedEtaMins * 60 * 1000);
+        const baseMs = isFutureScheduled ? scheduledSlotMs : Date.now();
+        order.estimatedDeliveryAt = new Date(baseMs + resolvedEtaMins * 60 * 1000);
       }
 
       if (cancellationReason) order.cancellationReason = cancellationReason;
+
+      const isTerminalCancel = ['Cancelled', 'Rejected'].includes(nextStatus);
+      const wasTerminalCancel = ['Cancelled', 'Rejected'].includes(prevStatus);
+      if (isTerminalCancel && !wasTerminalCancel) {
+        order.cancelledBy = 'Admin';
+        order.cancelledAt = new Date();
+      }
 
       const dispatchStatuses = ['Dispatched', 'Out for Delivery', 'PickedUp'];
       if (dispatchStatuses.includes(nextStatus)) {
@@ -1283,6 +1600,13 @@ function createRouter(io) {
 
       await order.save();
 
+      if (isTerminalCancel && !wasTerminalCancel) {
+        await Promise.all([
+          releaseCouponUsage(order),
+          rollbackCustomerStatsOnCancel(order),
+        ]);
+      }
+
       const socketIo = req.app.get('io') || io;
       if (nextStatus === 'Delivered') {
         await deductRecipeStockOnce(order._id, socketIo);
@@ -1307,7 +1631,7 @@ function createRouter(io) {
     try {
       const { mode, partnerId, partnerName, partnerPhone, vehicleNumber, deliveryCharge } =
         req.body || {};
-      const order = await Order.findById(req.params.id);
+      const order = await findOrderByIdOrNumber(req.params.id);
       if (!order) return res.status(404).json({ success: false, message: 'Order not found.' });
 
       if (partnerId) order.assignedPartnerId = partnerId;
@@ -1348,13 +1672,14 @@ function createRouter(io) {
   router.post('/orders/:id/refund', requireAuth, async (req, res) => {
     try {
       const { amount, reason } = req.body || {};
-      const order = await Order.findById(req.params.id);
+      const order = await findOrderByIdOrNumber(req.params.id);
       if (!order) return res.status(404).json({ success: false, message: 'Order not found.' });
 
       const refundAmt = Number(amount ?? order.totalAmount) || 0;
       order.refundStatus = 'Processed';
       order.refundAmount = refundAmt;
       order.status = 'Refunded';
+      order.statusHistory = Array.isArray(order.statusHistory) ? order.statusHistory : [];
       order.statusHistory.push({
         status: 'Refunded',
         by: req.user.name,
@@ -1400,7 +1725,7 @@ function createRouter(io) {
         status = '',
       } = req.body || {};
 
-      const order = await Order.findById(req.params.id);
+      const order = await findOrderByIdOrNumber(req.params.id);
       if (!order) {
         return res.status(404).json({ success: false, message: 'Order not found.' });
       }
@@ -1411,6 +1736,13 @@ function createRouter(io) {
       order.statusHistory = Array.isArray(order.statusHistory) ? order.statusHistory : [];
 
       if (normalizedMethod === 'COD') {
+        if (['Cancelled', 'Rejected', 'Delivered', 'Refunded'].includes(order.status)) {
+          return res.status(400).json({
+            success: false,
+            message: 'Is order status par payment method change nahi kiya ja sakta.',
+          });
+        }
+
         const codStatus = String(paymentStatus || status || 'Pending (COD)').trim();
 
         order.paymentMethod = 'COD';
@@ -1545,7 +1877,8 @@ function createRouter(io) {
         name: req.body.name,
         description: req.body.description || '',
       });
-      io?.emit('menu:updated');
+      const socketIo = req.app.get('io') || io;
+      socketIo?.emit('menu:updated');
       return res.status(201).json({ success: true, category: cat });
     } catch (err) {
       return res.status(400).json({ success: false, message: err.message });
@@ -1555,7 +1888,8 @@ function createRouter(io) {
   router.post('/menu/products', requireAuth, async (req, res) => {
     try {
       const prod = await Product.create(req.body);
-      io?.emit('menu:updated');
+      const socketIo = req.app.get('io') || io;
+      socketIo?.emit('menu:updated');
       return res.status(201).json({ success: true, product: prod });
     } catch (err) {
       return res.status(400).json({ success: false, message: err.message });
@@ -1564,20 +1898,24 @@ function createRouter(io) {
 
   router.patch('/menu/products/:id', requireAuth, async (req, res) => {
     try {
+      if (!mongoose.Types.ObjectId.isValid(String(req.params.id || ''))) {
+        return res.status(400).json({ success: false, message: 'Invalid product ID.' });
+      }
       const prod = await Product.findByIdAndUpdate(
         req.params.id,
         { $set: req.body },
         { new: true }
       );
+      const socketIo = req.app.get('io') || io;
       if (prod && prod.inStock === false) {
-        await pushNotification(io, {
+        await pushNotification(socketIo, {
           type: 'menu',
           severity: 'warning',
           title: `Out of Stock: ${prod.name}`,
           message: `${prod.name} is marked Out of Stock.`,
         });
       }
-      io?.emit('menu:updated');
+      socketIo?.emit('menu:updated');
       return res.json({ success: true, product: prod });
     } catch (err) {
       return res.status(400).json({ success: false, message: err.message });
@@ -1586,8 +1924,12 @@ function createRouter(io) {
 
   router.delete('/menu/products/:id', requireAuth, async (req, res) => {
     try {
+      if (!mongoose.Types.ObjectId.isValid(String(req.params.id || ''))) {
+        return res.status(400).json({ success: false, message: 'Invalid product ID.' });
+      }
       await Product.findByIdAndDelete(req.params.id);
-      io?.emit('menu:updated');
+      const socketIo = req.app.get('io') || io;
+      socketIo?.emit('menu:updated');
       return res.json({ success: true });
     } catch (err) {
       return res.status(500).json({ success: false, message: err.message });
@@ -1607,7 +1949,8 @@ function createRouter(io) {
         item.price = Math.max(1, Math.round(Number(item.price || 0) * factor));
         await item.save();
       }
-      io?.emit('menu:updated');
+      const socketIo = req.app.get('io') || io;
+      socketIo?.emit('menu:updated');
       return res.json({ success: true, updatedCount: items.length });
     } catch (err) {
       return res.status(500).json({ success: false, message: err.message });
