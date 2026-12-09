@@ -33,6 +33,31 @@ const storeSettingsSchema = new mongoose.Schema(
       default: '+91 98260 00000',
       trim: true,
     },
+    supportWhatsApp: {
+      type: String,
+      default: '+91 62636 15262',
+      trim: true,
+    },
+    upiId: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    instagramUrl: {
+      type: String,
+      default: 'https://www.instagram.com/',
+      trim: true,
+    },
+    whatsappUrl: {
+      type: String,
+      default: 'https://wa.me/916263615262',
+      trim: true,
+    },
+    websiteUrl: {
+      type: String,
+      default: 'https://indoriteanight.vercel.app',
+      trim: true,
+    },
     operatingHoursText: {
       type: String,
       default: '10:30 PM - 03:30 AM',
@@ -48,6 +73,12 @@ const storeSettingsSchema = new mongoose.Schema(
       default: '03:30', // 03:30 AM
       trim: true,
     },
+    scheduleLeadMins: {
+      type: Number,
+      default: 30,
+      min: 10,
+      max: 180,
+    },
     defaultEtaMins: {
       type: Number,
       default: 30,
@@ -62,9 +93,18 @@ const storeSettingsSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+    isClosed: {
+      type: Boolean,
+      default: false,
+    },
     temporaryPause: {
       type: Boolean,
       default: false,
+    },
+    pauseReason: {
+      type: String,
+      default: '',
+      trim: true,
     },
     closedMessage: {
       type: String,

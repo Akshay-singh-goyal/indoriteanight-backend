@@ -37,10 +37,12 @@ function serializeSettings(doc) {
   const plain = doc.toObject ? doc.toObject() : { ...doc };
   const resolvedName = plain.storeName || plain.businessName || 'Indori Tea Night';
   const resolvedOpen =
-    plain.isKitchenOpen !== undefined
-      ? Boolean(plain.isKitchenOpen)
-      : plain.isOpen !== undefined
+    plain.isOpen !== undefined
       ? Boolean(plain.isOpen)
+      : plain.isKitchenOpen !== undefined
+      ? Boolean(plain.isKitchenOpen)
+      : plain.isClosed !== undefined
+      ? !Boolean(plain.isClosed)
       : true;
 
   return {
@@ -49,9 +51,17 @@ function serializeSettings(doc) {
     businessName: plain.businessName || resolvedName,
     openingTime: plain.openingTime || '22:30',
     closingTime: plain.closingTime || '03:30',
+    operatingHoursText: plain.operatingHoursText || '10:30 PM - 03:30 AM',
+    scheduleLeadMins: Number(plain.scheduleLeadMins) || 30,
     defaultEtaMins: Number(plain.defaultEtaMins) || 30,
     isKitchenOpen: resolvedOpen,
     isOpen: resolvedOpen,
+    isClosed: !resolvedOpen,
+    temporaryPause: Boolean(plain.temporaryPause),
+    pauseReason: plain.pauseReason || '',
+    closedMessage:
+      plain.closedMessage ||
+      'Kitchen is currently closed. You can schedule an order for opening hours.',
   };
 }
 
@@ -68,6 +78,19 @@ router.get('/store/settings', async (req, res) => {
   }
 });
 
+router.get('/storefront/status', async (req, res) => {
+  try {
+    const doc = await getOrCreateSettings();
+    return res.json({
+      success: true,
+      settings: serializeSettings(doc),
+    });
+  } catch (err) {
+    console.error('GET /storefront/status error:', err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 async function updateStoreSettingsHandler(req, res) {
   try {
     const doc = await getOrCreateSettings();
@@ -77,13 +100,21 @@ async function updateStoreSettingsHandler(req, res) {
       city,
       address,
       phone,
+      supportWhatsApp,
+      upiId,
+      instagramUrl,
+      whatsappUrl,
+      websiteUrl,
       operatingHoursText,
       openingTime,
       closingTime,
+      scheduleLeadMins,
       defaultEtaMins,
       isKitchenOpen,
       isOpen,
+      isClosed,
       temporaryPause,
+      pauseReason,
       closedMessage,
       freeDeliveryThreshold,
       deliveryFee,
@@ -101,6 +132,12 @@ async function updateStoreSettingsHandler(req, res) {
     if (city !== undefined) doc.city = String(city).trim();
     if (address !== undefined) doc.address = String(address).trim();
     if (phone !== undefined) doc.phone = String(phone).trim();
+    if (supportWhatsApp !== undefined) doc.supportWhatsApp = String(supportWhatsApp).trim();
+    if (upiId !== undefined) doc.upiId = String(upiId).trim();
+    if (instagramUrl !== undefined) doc.instagramUrl = String(instagramUrl).trim();
+    if (whatsappUrl !== undefined) doc.whatsappUrl = String(whatsappUrl).trim();
+    if (websiteUrl !== undefined) doc.websiteUrl = String(websiteUrl).trim();
+
     if (operatingHoursText !== undefined) {
       doc.operatingHoursText = String(operatingHoursText).trim();
     }
@@ -113,19 +150,36 @@ async function updateStoreSettingsHandler(req, res) {
       doc.closingTime = String(closingTime).trim();
     }
 
+    if (scheduleLeadMins !== undefined && !Number.isNaN(Number(scheduleLeadMins))) {
+      doc.scheduleLeadMins = Math.min(180, Math.max(10, Number(scheduleLeadMins)));
+    }
+
     if (defaultEtaMins !== undefined && !Number.isNaN(Number(defaultEtaMins))) {
       doc.defaultEtaMins = Math.min(180, Math.max(5, Number(defaultEtaMins)));
     }
 
-    const nextOpen = isKitchenOpen !== undefined ? isKitchenOpen : isOpen;
+    const nextOpen =
+      isOpen !== undefined
+        ? isOpen
+        : isKitchenOpen !== undefined
+        ? isKitchenOpen
+        : isClosed !== undefined
+        ? !Boolean(isClosed)
+        : undefined;
+
     if (nextOpen !== undefined) {
       const flag = Boolean(nextOpen);
       doc.isKitchenOpen = flag;
       doc.isOpen = flag;
+      doc.isClosed = !flag;
     }
 
     if (temporaryPause !== undefined) {
       doc.temporaryPause = Boolean(temporaryPause);
+    }
+
+    if (pauseReason !== undefined) {
+      doc.pauseReason = String(pauseReason).trim();
     }
 
     if (closedMessage !== undefined) {
@@ -168,8 +222,10 @@ async function updateStoreSettingsHandler(req, res) {
   }
 }
 
-// Support both PATCH and PUT
+// Support PATCH, PUT & /storefront/status cleanly
 router.patch('/store/settings', updateStoreSettingsHandler);
 router.put('/store/settings', updateStoreSettingsHandler);
+router.patch('/storefront/status', updateStoreSettingsHandler);
+router.put('/storefront/status', updateStoreSettingsHandler);
 
 module.exports = router;
